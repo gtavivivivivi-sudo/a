@@ -38,7 +38,7 @@ jobs:
       contents: write   # publish the kernel to a GitHub Release
     # macos-15 runner: the builds that passed here used Xcode 16.x (owner's note)
     # 2026-12-01: Intel pool, the arm64 macos-15 runners were never assigned (capacity); back: macos-15
-    runs-on: macos-15-intel
+    runs-on: macos-15
     # if someone touches this runs on PLEASE STOP, DO NOT SET MACOS 14 OR 26 THEY WILL BREAK EVERYTHING
     timeout-minutes: 120
     steps:
