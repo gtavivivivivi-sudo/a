@@ -1,0 +1,63 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2112,6 +2112,17 @@ proc_exit(proc_t p)
+ 
+ 	uth = current_uthread();
+ 
++#if defined(ARM64_BOARD_CONFIG_QEMUVM)
++	/*
++	 * QEMUVM: exit status of the two daemons launchd keeps starting again
++	 * (a crash is already printed by qemuvm_crash_log; this shows a plain exit).
++	 */
++	if (strcmp(p->p_comm, "bluetoothd") == 0 || strcmp(p->p_comm, "fairplayd.A2") == 0) {
++		printf("EXIT %s[%d] status 0x%x (exit code %d, signal %d)\n", p->p_comm,
++		    proc_getpid(p), p->p_xstat, WEXITSTATUS(p->p_xstat), WTERMSIG(p->p_xstat));
++	}
++#endif
++
+ 	proc_lock(p);
+ 	proc_transstart(p, 1, 0);
+ 	if (!(p->p_lflag & P_LEXIT)) {
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4505,6 +4505,30 @@ fg_vn_data_free(void *fgvndata)
+ 	kfree_type(struct fd_vn_data, fvdata);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_QEMUVM)
++/*
++ * QEMUVM: bluetoothd and fairplayd.A2 are started again and again by launchd.
++ * Print the paths they fail to open (a missing device node shows up here).
++ */
++static void
++qemuvm_open_fail_log(proc_t p, struct nameidata *ndp, int error)
++{
++	char path[96] = "?";
++	size_t len = 0;
++
++	if (strcmp(p->p_comm, "bluetoothd") != 0 && strcmp(p->p_comm, "fairplayd.A2") != 0) {
++		return;
++	}
++	if (ndp->ni_segflg == UIO_USERSPACE || ndp->ni_segflg == UIO_USERSPACE32 ||
++	    ndp->ni_segflg == UIO_USERSPACE64) {
++		if (copyinstr(ndp->ni_dirp, path, sizeof(path), &len) != 0 && len == 0) {
++			strlcpy(path, "?", sizeof(path));
++		}
++	}
++	printf("OPEN-FAIL %s[%d] error %d path %s\n", p->p_comm, proc_getpid(p), error, path);
++}
++#endif /* ARM64_BOARD_CONFIG_QEMUVM */
++
+ /*
+  * Check permissions, allocate an open file structure,
+  * and call the device open routine if any.
+@@ -4596,6 +4620,9 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+ 		if (error == ERESTART) {
+ 			error = EINTR;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_QEMUVM)
++		qemuvm_open_fail_log(p, ndp, error);
++#endif
+ 		fp_free(p, indx, fp);
+ 		return error;
+ 	}

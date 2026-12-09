@@ -1,0 +1,18 @@
+From: iPadOS-Cappu <noreply@localhost>
+Subject: [PATCH] qemuvm: accept the real QEMU virt MPIDR (core in Aff0); cpus=2 panicked with invalid topology cpu=1 mpidr=0x1
+
+diff --git a/iokit/Kernel/arm/QemuVMCPU.cpp b/iokit/Kernel/arm/QemuVMCPU.cpp
+index 4941e18..ac32c54 100644
+--- a/iokit/Kernel/arm/QemuVMCPU.cpp
++++ b/iokit/Kernel/arm/QemuVMCPU.cpp
+@@ -76,8 +76,8 @@ QemuVMCPU::start(IOService *provider)
+ 	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
+ 		return false;
+ 	}
+-	/* MPIDR Aff1 = core: 0x000-0x500 A55, 0x600/0x700 A76 */
+-	if (cpu->phys_id > 0x700 || (cpu->phys_id & 0xff) != 0 ||
++	/* QEMU virt numbers the cores in MPIDR Aff0 (0..7, Aff1 = 0), checked on QEMU 8.2.2 */
++	if (cpu->phys_id >= QEMUVM_SMP_MAX_CPUS ||
+ 	    topology->num_cpus > QEMUVM_SMP_MAX_CPUS) {
+ 		panic("QEMUVM CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
+ 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);

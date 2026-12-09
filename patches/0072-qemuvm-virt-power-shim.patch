@@ -1,0 +1,393 @@
+diff --git a/iokit/Kernel/arm/QemuVMPower.cpp b/iokit/Kernel/arm/QemuVMPower.cpp
+new file mode 100644
+index 0000000..468bcee
+--- /dev/null
++++ b/iokit/Kernel/arm/QemuVMPower.cpp
+@@ -0,0 +1,204 @@
++/*
++ * IOKit shim for the QEMU `virt-power` device (battery and brightness). The
++ * register work is in the Rust core, see qemuvm_vpower.h.
++ *
++ * Changes made on the host arrive as an interrupt. The registry is polled only
++ * when the device has none, or when the boot-arg qemuvm_vpower_poll=<ms> asks.
++ *
++ * Off unless the boot-arg qemuvm_vpower=1 is given: stock QEMU has nothing at
++ * that address and reading it would fault the kernel.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(QEMUVM)
++#include <IOKit/IOService.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOInterruptEventSource.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm64/board_config.h>
++#include "qemuvm_vpower.h"
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++#if defined(QEMUVM_GICV2)
++/* pexpert/arm/pe_fiq.c */
++extern "C" int qemuvm_gic_register_spi(uint32_t intid, void (*handler)(void *), void *context);
++#endif
++
++static_assert(sizeof(struct qemuvm_vpower_state) == 28, "must match the Rust struct");
++
++/* used only without an interrupt; the registry is written only on change */
++#define QEMUVM_VPOWER_POLL_MS 50
++
++class QemuVMPower : public IOService {
++	OSDeclareDefaultStructors(QemuVMPower);
++
++	uintptr_t           fRegs;
++	IOWorkLoop         *fWorkLoop;
++	IOTimerEventSource *fTimer;
++	IOInterruptEventSource *fEvent;  /* moves the interrupt to the work loop */
++	uint32_t            fPollMs;     /* 0: no polling */
++	IOLock             *fLock;   /* publish(): timer thread and setProperties() */
++	struct qemuvm_vpower_state fLast;
++	bool                fPublished;
++
++	void publish(void);
++	bool startInterrupt(void);
++	bool startTimer(void);
++	static void poll(OSObject *owner, IOTimerEventSource *sender);
++	static void changed(OSObject *owner, IOInterruptEventSource *sender, int count);
++	static void interrupt(void *context);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(QemuVMPower, IOService);
++
++bool
++QemuVMPower::start(IOService *provider)
++{
++	uint32_t enabled = 0;
++
++	if (!PE_parse_boot_argn("qemuvm_vpower", &enabled, sizeof(enabled)) || enabled != 1) {
++		return false;
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fRegs = (uintptr_t)ml_io_map(QEMUVM_VPOWER_PHYS, QEMUVM_VPOWER_SIZE);
++	if (fRegs == 0 || qemuvm_vpower_probe(fRegs) != 0) {
++		IOLog("QEMUVM POWER: no virt-power device\n");
++		return false;
++	}
++	fLock = IOLockAlloc();
++	if (fLock == NULL) {
++		return false;
++	}
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fWorkLoop == NULL) {
++		return false;
++	}
++	publish();
++	bool irq = startInterrupt();
++	/* a change between the first read and enabling the interrupt */
++	publish();
++	if (!PE_parse_boot_argn("qemuvm_vpower_poll", &fPollMs, sizeof(fPollMs))) {
++		fPollMs = irq ? 0 : QEMUVM_VPOWER_POLL_MS;
++	}
++	if (fPollMs != 0 && !startTimer()) {
++		IOLog("QEMUVM POWER: no poll timer\n");
++		fPollMs = 0;
++	}
++	IOLog("QEMUVM POWER: interrupt %s, poll %u ms\n", irq ? "on" : "off", fPollMs);
++	registerService();
++	IOLog("QEMUVM POWER: virt-power registered\n");
++	return true;
++}
++
++bool
++QemuVMPower::startInterrupt(void)
++{
++	fEvent = IOInterruptEventSource::interruptEventSource(this, &QemuVMPower::changed);
++	if (fEvent == NULL || fWorkLoop->addEventSource(fEvent) != kIOReturnSuccess) {
++		OSSafeReleaseNULL(fEvent);
++		return false;
++	}
++	fEvent->enable();
++#if defined(QEMUVM_GICV2)
++	/* the handler is in place before the device may raise the line */
++	if (qemuvm_gic_register_spi(QEMUVM_VPOWER_INTID, &QemuVMPower::interrupt, this) == 0) {
++		return qemuvm_vpower_irq_enable(fRegs) == 0;
++	}
++#endif
++	return false;
++}
++
++bool
++QemuVMPower::startTimer(void)
++{
++	fTimer = IOTimerEventSource::timerEventSource(this, &QemuVMPower::poll);
++	if (fTimer == NULL || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
++		OSSafeReleaseNULL(fTimer);
++		return false;
++	}
++	fTimer->setTimeoutMS(fPollMs);
++	return true;
++}
++
++/* Interrupt level: quiet the device, leave the work to the work loop. */
++void
++QemuVMPower::interrupt(void *context)
++{
++	QemuVMPower *self = (QemuVMPower *)context;
++
++	qemuvm_vpower_irq_ack(self->fRegs);
++	self->fEvent->interruptOccurred(NULL, NULL, 0);
++}
++
++void
++QemuVMPower::changed(OSObject *owner, IOInterruptEventSource *sender __unused, int count __unused)
++{
++	((QemuVMPower *)owner)->publish();
++}
++
++void
++QemuVMPower::publish(void)
++{
++	struct qemuvm_vpower_state s = {};
++
++	IOLockLock(fLock);
++	qemuvm_vpower_read(fRegs, &s);
++	if (fPublished && memcmp(&s, &fLast, sizeof(s)) == 0) {
++		IOLockUnlock(fLock);
++		return;
++	}
++	fLast = s;
++	fPublished = true;
++	setProperty("CurrentCapacity", s.now_mah, 32);
++	setProperty("MaxCapacity", s.full_mah, 32);
++	setProperty("DesignCapacity", s.design_mah, 32);
++	setProperty("Percent", s.percent, 32);
++	setProperty("Health", s.health, 32);
++	setProperty("Brightness", s.brightness, 32);
++	setProperty("IsCharging", s.status == 1);
++	setProperty("FullyCharged", s.status == 2);
++	IOLockUnlock(fLock);
++}
++
++void
++QemuVMPower::poll(OSObject *owner, IOTimerEventSource *sender)
++{
++	QemuVMPower *self = (QemuVMPower *)owner;
++
++	self->publish();
++	sender->setTimeoutMS(self->fPollMs);
++}
++
++/*
++ * The only write: { "Brightness" = number }. No privilege check: the userland
++ * process that drives the backlight does not run as root.
++ */
++IOReturn
++QemuVMPower::setProperties(OSObject *properties)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++	OSNumber *number = dict ? OSDynamicCast(OSNumber, dict->getObject("Brightness")) : NULL;
++
++	if (number == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (fLock == NULL || !fPublished) {
++		return kIOReturnNotReady;
++	}
++	/* the register write takes effect at once; read it back without waiting */
++	qemuvm_vpower_set_brightness(fRegs, number->unsigned32BitValue());
++	publish();
++	return kIOReturnSuccess;
++}
++#endif /* QEMUVM */
+diff --git a/iokit/Kernel/arm/qemuvm_vpower.h b/iokit/Kernel/arm/qemuvm_vpower.h
+new file mode 100644
+index 0000000..f42778b
+--- /dev/null
++++ b/iokit/Kernel/arm/qemuvm_vpower.h
+@@ -0,0 +1,59 @@
++/*
++ * C ABI between the IOKit shim (QemuVMPower.cpp) and the Rust driver core of
++ * the QEMU `virt-power` device. The shim owns matching, mapping, the timer and
++ * the registry properties. Rust owns every register access.
++ *
++ * Device: 4 KiB at physical 0x090d0000, 32-bit registers:
++ *   0x00 ID ("VPWR" = 0x56505752)   0x04 PERCENT
++ *   0x08 STATUS (0 discharging, 1 charging, 2 full, 3 idle)
++ *   0x0c HEALTH (full capacity, % of design)
++ *   0x10 DESIGN_MAH   0x14 FULL_MAH   0x18 NOW_MAH
++ *   0x1c BRIGHTNESS (%, guest writable)
++ *   0x20 IRQ_STATUS (bit 0: host changed a value; write 1 to clear)
++ *   0x24 IRQ_ENABLE (bit 0)
++ * The interrupt is SPI 11 (GIC INTID 43), level. Older QEMU builds lack the
++ * last two registers and the interrupt.
++ *
++ * `regs` is the kernel virtual address of the mapped page. None of the
++ * functions may block, allocate or keep `regs` or `state`.
++ */
++#ifndef _QEMUVM_VPOWER_H
++#define _QEMUVM_VPOWER_H
++
++#include <stdint.h>
++
++#define QEMUVM_VPOWER_PHYS 0x090d0000UL
++#define QEMUVM_VPOWER_SIZE 0x1000UL
++#define QEMUVM_VPOWER_INTID (32 + 11)
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Rust side: #[repr(C)], seven u32 in this order */
++struct qemuvm_vpower_state {
++	uint32_t percent;
++	uint32_t status;
++	uint32_t health;
++	uint32_t design_mah;
++	uint32_t full_mah;
++	uint32_t now_mah;
++	uint32_t brightness;
++};
++
++/* 0 when the ID register matches, -1 otherwise */
++int32_t qemuvm_vpower_probe(uintptr_t regs);
++/* fill *state from the registers */
++void qemuvm_vpower_read(uintptr_t regs, struct qemuvm_vpower_state *state);
++/* the core clamps percent to 100 */
++void qemuvm_vpower_set_brightness(uintptr_t regs, uint32_t percent);
++/* enable the interrupt; 0 on success, -1 when the device has none */
++int32_t qemuvm_vpower_irq_enable(uintptr_t regs);
++/* acknowledge; returns the bits that were pending. Safe at interrupt level. */
++uint32_t qemuvm_vpower_irq_ack(uintptr_t regs);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _QEMUVM_VPOWER_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index bdad67e..0e78cb0 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -63,6 +63,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = IOCoreSurfaceRoot;"
+     "   },"
+     "   {"
++    "     'IOClass'         = QemuVMPower;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = QemuVMPower;"
++    "   },"
++    "   {"
+     "     'IOClass'         = AppleCLCD;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'qemuvm,display';"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 824652d..e91d233 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -15,6 +15,9 @@ iokit/Kernel/arm/QemuVMKeyStore.cpp                               optional iokit
+ iokit/Kernel/arm/QemuVMWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/QemuVMSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/QemuVMFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/QemuVMPower.cpp                                  optional iokitcpp
++# generated from Rust by the virt-power stage script
++iokit/Kernel/arm/qemuvm_vpower_core.s                             optional iokitcpp
+ iokit/Kernel/arm/hid/QemuVMHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 0a5b7e1..7cd9a79 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1889,6 +1889,11 @@ sleh_irq(arm_saved_state_t *state)
+ 		cpu_signal_handler();
+ 	} else {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
++#if defined(QEMUVM_GICV2)
++		if (qemuvm_gic_dispatch_spi(intid)) {
++			/* handled by a built-in driver */
++		} else
++#endif
+ 		if (cdp->interrupt_handler) {
+ 			cdp->interrupt_handler(cdp->interrupt_target,
+ 			    cdp->interrupt_refCon,
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index bf35b43..d012b9f 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -74,6 +74,54 @@ qemuvm_gic_eoi(uint32_t iar)
+ 	gicc_write32(GICC_EOIR, iar);
+ }
+ 
++/*
++ * One shared peripheral interrupt (SPI) for a built-in driver. The handler runs
++ * at interrupt level, must quiet the device and must not block.
++ */
++static uint32_t qemuvm_spi_intid;
++static void (*qemuvm_spi_handler)(void *);
++static void *qemuvm_spi_context;
++
++/* 0 on success, -1 if the id is not an SPI or the slot is taken */
++int
++qemuvm_gic_register_spi(uint32_t intid, void (*handler)(void *), void *context)
++{
++	if (!gicd_base || intid < 32 || intid >= 1020 || handler == NULL ||
++	    qemuvm_spi_handler != NULL) {
++		return -1;
++	}
++	uint32_t reg = (intid / 32) * 4, bit = 1U << (intid % 32);
++	uint32_t word = intid & ~3U, shift = (intid % 4) * 8;
++
++	qemuvm_spi_intid = intid;
++	qemuvm_spi_context = context;
++	os_atomic_store(&qemuvm_spi_handler, handler, release);
++
++	/* Group 1 like the timer and IPIs, same priority, level, boot CPU */
++	gicd_write32(GICD_IGROUPR0 + reg, gicd_read32(GICD_IGROUPR0 + reg) | bit);
++	gicd_write32(GICD_IPRIORITYR0 + word,
++	    (gicd_read32(GICD_IPRIORITYR0 + word) & ~(0xFFU << shift)) | (0xA0U << shift));
++	gicd_write32(GICD_ITARGETSR0 + word,
++	    (gicd_read32(GICD_ITARGETSR0 + word) & ~(0xFFU << shift)) |
++	    ((qemuvm_gic_cpumask[0] ? qemuvm_gic_cpumask[0] : 1U) << shift));
++	__builtin_arm_dsb(DSB_SY);
++	gicd_write32(GICD_ISENABLER0 + reg, bit);
++	return 0;
++}
++
++/* Called by sleh_irq; true when the interrupt belongs to the registered driver */
++int
++qemuvm_gic_dispatch_spi(uint32_t intid)
++{
++	void (*handler)(void *) = os_atomic_load(&qemuvm_spi_handler, acquire);
++
++	if (handler == NULL || intid != qemuvm_spi_intid) {
++		return 0;
++	}
++	handler(qemuvm_spi_context);
++	return 1;
++}
++
+ void
+ qemuvm_gic_send_sgi(unsigned int logical_cpu, unsigned int sgi)
+ {
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index 1c0a212..2653655 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -39,6 +39,8 @@ void pe_init_fiq(void);
+ #if defined(ARM64_BOARD_CONFIG_QEMUVM)
+ extern uint32_t qemuvm_vtimer_intid;
+ extern uint32_t qemuvm_gic_ack(void);
++extern int qemuvm_gic_register_spi(uint32_t intid, void (*handler)(void *), void *context);
++extern int qemuvm_gic_dispatch_spi(uint32_t intid);
+ extern void qemuvm_gic_eoi(uint32_t iar);
+ extern void qemuvm_gic_send_sgi(unsigned int logical_cpu, unsigned int sgi);
+ #endif

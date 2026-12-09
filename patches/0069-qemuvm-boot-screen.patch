@@ -1,0 +1,167 @@
+From: iPadOS-Cappu <noreply@localhost>
+Subject: [PATCH] qemuvm: boot screen (logo, im alive blink) drawn by AppleCLCD; the kernel log stays on the serial port
+
+diff --git a/iokit/Kernel/arm/QemuVMFramebuffer.cpp b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+--- a/iokit/Kernel/arm/QemuVMFramebuffer.cpp
++++ b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+@@ -105,6 +105,8 @@
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
++	bool          fBootScreen;    /* logo + "im alive" are drawn until the first swap */
++	int32_t       fAliveOn;       /* -1 = not drawn yet */
+ 	uint8_t       fPending[QEMUVM_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+@@ -118,6 +120,111 @@
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++/*
++ * Boot screen (boot-arg qemuvm_bootscreen=0 turns it off). Real iBoot draws the
++ * logo before XNU starts; here nothing does, so the panel stays black while the
++ * kernel log goes to the serial port. The silhouette is built from circles with
++ * integer maths only (no floating point in the kernel), in logo units * 16.
++ * "im alive" in the top left corner is shown for one second every five seconds,
++ * from the vsync timer: if it stops blinking, the kernel's timers stopped.
++ */
++extern "C" unsigned char iso_font[256 * 16];
++
++struct qemuvm_circle {
++	int32_t x, y, r;
++};
++
++static inline bool
++qemuvm_in_circle(int64_t x16, int64_t y16, const qemuvm_circle &c)
++{
++	int64_t dx = x16 - (int64_t)c.x * 16, dy = y16 - (int64_t)c.y * 16, r = (int64_t)c.r * 16;
++	return dx * dx + dy * dy <= r * r;
++}
++
++/* x16, y16: logo units * 16, origin at the logo centre, y down. Logo box: 100 x 112 units. */
++static bool
++qemuvm_logo_covers(int64_t x16, int64_t y16)
++{
++	static const qemuvm_circle body[6] = { { -16, 4, 31 }, { 16, 4, 31 }, { -14, 16, 34 }, { 14, 16, 34 }, { -9, 27, 29 }, { 9, 27, 29 } };
++	static const qemuvm_circle bite = { 50, 2, 19 };
++	static const qemuvm_circle leafA = { 34, -27, 30 }, leafB = { 0, -55, 30 };
++
++	if (qemuvm_in_circle(x16, y16, leafA) && qemuvm_in_circle(x16, y16, leafB)) {
++		return true;
++	}
++	if (qemuvm_in_circle(x16, y16, bite)) {
++		return false;
++	}
++	for (int i = 0; i < 6; i++) {
++		if (qemuvm_in_circle(x16, y16, body[i])) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++qemuvm_draw_logo(uint8_t *base, uint32_t rowBytes, uint32_t w, uint32_t h)
++{
++	/* 100 logo units = w * 100 / 480 pixels (150 px on a 720 px wide panel) */
++	int32_t cx = (int32_t)(w / 2), cy = (int32_t)(h * 45 / 100);
++	int32_t halfW = (int32_t)(w * 60 / 480) + 2, halfH = (int32_t)(w * 64 / 480) + 2;
++
++	for (int32_t dy = -halfH; dy <= halfH; dy++) {
++		int32_t py = cy + dy;
++		if (py < 0 || py >= (int32_t)h) {
++			continue;
++		}
++		volatile uint32_t *row = (volatile uint32_t *)(base + (uint64_t)py * rowBytes);
++		for (int32_t dx = -halfW; dx <= halfW; dx++) {
++			int32_t px = cx + dx;
++			if (px < 0 || px >= (int32_t)w) {
++				continue;
++			}
++			/* 2 x 2 samples per pixel for smooth edges */
++			uint32_t hits = 0;
++			for (int sy = 0; sy < 2; sy++) {
++				for (int sx = 0; sx < 2; sx++) {
++					int64_t x16 = ((int64_t)(dx * 2 + sx) * 7680) / (2 * (int64_t)w);
++					int64_t y16 = ((int64_t)(dy * 2 + sy) * 7680) / (2 * (int64_t)w);
++					hits += qemuvm_logo_covers(x16, y16) ? 1 : 0;
++				}
++			}
++			uint32_t g = hits * 255 / 4;
++			row[px] = 0xff000000u | (g << 16) | (g << 8) | g;
++		}
++	}
++}
++
++/* 8 x 16 font, doubled; background is drawn too, so an "off" string erases itself */
++static void
++qemuvm_draw_text(uint8_t *base, uint32_t rowBytes, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0,
++    const char *s, uint32_t fg, uint32_t bg)
++{
++	for (uint32_t i = 0; s[i] != 0; i++) {
++		const unsigned char *glyph = iso_font + (unsigned char)s[i] * 16;
++		for (uint32_t gy = 0; gy < 16; gy++) {
++			for (uint32_t sy = 0; sy < 2; sy++) {
++				uint32_t py = y0 + gy * 2 + sy;
++				if (py >= h) {
++					continue;
++				}
++				volatile uint32_t *row = (volatile uint32_t *)(base + (uint64_t)py * rowBytes);
++				for (uint32_t gx = 0; gx < 8; gx++) {
++					uint32_t px = x0 + (i * 8 + gx) * 2;
++					if (px + 1 >= w) {
++						continue;
++					}
++					uint32_t v = (glyph[gy] & (1u << gx)) ? fg : bg;
++					row[px] = v;
++					row[px + 1] = v;
++				}
++			}
++		}
++	}
++}
++
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -189,6 +296,14 @@
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	fVsync->setTimeoutUS(QEMUVM_FB_VSYNC_US);
+ 
++	int bootscreen = 1;
++	PE_parse_boot_argn("qemuvm_bootscreen", &bootscreen, sizeof(bootscreen));
++	fBootScreen = (bootscreen != 0);
++	fAliveOn = -1;
++	if (fBootScreen) {
++		qemuvm_draw_logo((uint8_t *)fPixels, fRowBytes, fWidth, fHeight);
++	}
++
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+@@ -204,6 +319,16 @@
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
++	if (fb->fBootScreen) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(now, &ns);
++		int32_t on = ((ns / NSEC_PER_SEC) % 5) == 0;
++		if (on != fb->fAliveOn) {
++			fb->fAliveOn = on;
++			qemuvm_draw_text((uint8_t *)fb->fPixels, fb->fRowBytes, fb->fWidth, fb->fHeight, 24, 24, "im alive",
++			    on ? 0xffffffffu : 0xff000000u, 0xff000000u);
++		}
++	}
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+@@ -273,6 +398,7 @@
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++	fBootScreen = false;
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, QEMUVM_FB_SWAP_REC_SIZE);
+ 	fDirty = true;

@@ -1,0 +1,25 @@
+diff --git a/osfmk/arm64/qemuvm_fbparams.h b/osfmk/arm64/qemuvm_fbparams.h
+index 7aba2bf..e193e8d 100644
+--- a/osfmk/arm64/qemuvm_fbparams.h
++++ b/osfmk/arm64/qemuvm_fbparams.h
+@@ -15,16 +15,16 @@
+ #define _ARM64_QEMUVM_FBPARAMS_H_
+ 
+ #ifndef QEMUVM_EARLY_FB_PHYS
+-#define QEMUVM_EARLY_FB_PHYS     0
++#define QEMUVM_EARLY_FB_PHYS     0x140000000ULL  /* QEMU virt: base of the 128 MiB video memory above the kernel RAM, qemu-vm.py decodes it (see 0066) */
+ #endif
+ #ifndef QEMUVM_EARLY_FB_WIDTH
+-#define QEMUVM_EARLY_FB_WIDTH    1536
++#define QEMUVM_EARLY_FB_WIDTH    1620
+ #endif
+ #ifndef QEMUVM_EARLY_FB_HEIGHT
+-#define QEMUVM_EARLY_FB_HEIGHT   2048
++#define QEMUVM_EARLY_FB_HEIGHT   2160
+ #endif
+ #ifndef QEMUVM_EARLY_FB_STRIDE
+-#define QEMUVM_EARLY_FB_STRIDE   6144    /* bytes per line (U: LK may pad) */
++#define QEMUVM_EARLY_FB_STRIDE   6480    /* 1620 * 4 */
+ #endif
+ 
+ #ifdef __ASSEMBLER__

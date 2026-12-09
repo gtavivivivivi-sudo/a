@@ -1,0 +1,43 @@
+From: iPadOS-Qemu <noreply@localhost>
+Subject: [PATCH] qemuvm: GICv2 without security extensions (QEMU virt): enable Group 1 and AckCtl
+
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 5d97702..4681b36 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -200,8 +200,18 @@ pe_init_fiq()
+ 	}
+ 	gicc_write32(GICC_PMR, 0xFF);
+ 	gicc_write32(GICC_BPR, 0);
+-	gicd_write32(GICD_CTLR, gicd_read32(GICD_CTLR) | GICD_CTLR_ENABLEGRP1);
+-	gicc_write32(GICC_CTLR, GICC_CTLR_ENABLEGRP1);
++	if (gicd_read32(GICD_TYPER) & GICD_TYPER_SECURITYEXTN) {
++		/* non-secure view: bit 0 enables Group 1 */
++		gicd_write32(GICD_CTLR, gicd_read32(GICD_CTLR) | GICD_CTLR_ENABLEGRP1);
++		gicc_write32(GICC_CTLR, GICC_CTLR_ENABLEGRP1);
++	} else {
++		/*
++		 * No security extensions (QEMU virt): bit 0 is Group 0, bit 1 is Group 1,
++		 * and GICC_IAR returns 1022 for a Group 1 interrupt unless AckCtl is set.
++		 */
++		gicd_write32(GICD_CTLR, gicd_read32(GICD_CTLR) | GICD_CTLR_ENABLEGRP0_BOTH);
++		gicc_write32(GICC_CTLR, GICC_CTLR_NOSEC_ENABLE);
++	}
+ 	__builtin_arm_dsb(DSB_SY);
+ 	__builtin_arm_isb(ISB_SY);
+ 	kprintf("QEMUVM GIC: GICv2 CPU%u iface mask 0x%x\n", ml_get_cpu_number_local(),
+diff --git a/pexpert/pexpert/arm64/QEMUVM.h b/pexpert/pexpert/arm64/QEMUVM.h
+index 28c6b7e..408f66f 100644
+--- a/pexpert/pexpert/arm64/QEMUVM.h
++++ b/pexpert/pexpert/arm64/QEMUVM.h
+@@ -99,6 +99,10 @@
+ #define GICC_IAR                  0x00C
+ #define GICC_EOIR                 0x010
+ #define GICC_CTLR_ENABLEGRP1      0x1     /* non-secure view */
++#define GICD_TYPER                0x004
++#define GICD_TYPER_SECURITYEXTN   0x400
++#define GICD_CTLR_ENABLEGRP0_BOTH 0x3     /* no security extensions: Group 0 | Group 1 */
++#define GICC_CTLR_NOSEC_ENABLE    0x7     /* no security extensions: Grp0 | Grp1 | AckCtl */
+ #define GIC_INTID_MASK            0x3FF   /* IAR[9:0]; IAR[12:10] is the SGI source CPU */
+ 
+ #endif /* ! _PEXPERT_ARM64_QEMUVM_H */

@@ -1,0 +1,202 @@
+From: iPadOS-Cappu <noreply@localhost>
+Subject: [PATCH] qemuvm: virt-wifi guest driver, network list in the IORegistry
+
+diff --git a/iokit/Kernel/arm/QemuVMWifi.cpp b/iokit/Kernel/arm/QemuVMWifi.cpp
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/iokit/Kernel/arm/QemuVMWifi.cpp
+@@ -0,0 +1,170 @@
++/*
++ * QemuVMWifi: guest side of the QEMU virt-wifi device.
++ *
++ * Reads the network list the host keeps in the device and publishes it in
++ * the IORegistry of this service as property "Networks" (array of
++ * dictionaries: SSID, Security, Channel, RSSI, Bars, BSSID) plus
++ * "RadioOn" and "Generation". Polled; the device interrupt is not used.
++ * Boot-arg qemuvm_wifi=0 turns the driver off.
++ */
++#include <IOKit/IOService.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSBoolean.h>
++#include <pexpert/pexpert.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define QEMUVM_WIFI_PHYS     0x090e0000ULL
++#define QEMUVM_WIFI_SIZE     0x1000
++#define QEMUVM_WIFI_ID       0x56574946u
++#define QEMUVM_WIFI_POLL_MS  250
++
++#define WR_ID        0x00
++#define WR_RADIO     0x04
++#define WR_COUNT     0x08
++#define WR_GEN       0x0c
++#define WR_INDEX     0x18
++#define WR_SECURITY  0x1c
++#define WR_CHANNEL   0x20
++#define WR_RSSI      0x24
++#define WR_SSID_LEN  0x28
++#define WR_BARS      0x2c
++#define WR_BSSID_LO  0x30
++#define WR_BSSID_HI  0x34
++#define WR_SSID      0x40
++
++static const char * const qemuvm_wifi_sec[] = { "Open", "WEP", "WPA2", "WPA3" };
++
++class QemuVMWifi : public IOService {
++	OSDeclareDefaultStructors(QemuVMWifi);
++
++	volatile uint32_t  *fRegs;
++	IOWorkLoop         *fWorkLoop;
++	IOTimerEventSource *fTimer;
++	uint32_t            fGen;
++	bool                fPublished;
++
++	uint32_t rd(uint32_t off) { return fRegs[off / 4]; }
++	void wr(uint32_t off, uint32_t v) { fRegs[off / 4] = v; }
++	void publish(void);
++	static void poll(OSObject *owner, IOTimerEventSource *sender);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(QemuVMWifi, IOService);
++
++bool
++QemuVMWifi::start(IOService *provider)
++{
++	uint32_t off = 1;
++
++	if (PE_parse_boot_argn("qemuvm_wifi", &off, sizeof(off)) && off == 0) {
++		return false;
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fRegs = (volatile uint32_t *)ml_io_map(QEMUVM_WIFI_PHYS, QEMUVM_WIFI_SIZE);
++	if (fRegs == NULL || rd(WR_ID) != QEMUVM_WIFI_ID) {
++		IOLog("QEMUVM WIFI: no virt-wifi device\n");
++		return false;
++	}
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fWorkLoop == NULL) {
++		return false;
++	}
++	fTimer = IOTimerEventSource::timerEventSource(this, &QemuVMWifi::poll);
++	if (fTimer == NULL || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
++		OSSafeReleaseNULL(fTimer);
++		return false;
++	}
++	publish();
++	fTimer->setTimeoutMS(QEMUVM_WIFI_POLL_MS);
++	registerService();
++	IOLog("QEMUVM WIFI: virt-wifi registered, %u networks\n", rd(WR_COUNT));
++	return true;
++}
++
++void
++QemuVMWifi::poll(OSObject *owner, IOTimerEventSource *sender)
++{
++	QemuVMWifi *self = (QemuVMWifi *)owner;
++
++	if (self->rd(WR_GEN) != self->fGen) {
++		self->publish();
++	}
++	sender->setTimeoutMS(QEMUVM_WIFI_POLL_MS);
++}
++
++void
++QemuVMWifi::publish(void)
++{
++	uint32_t gen, count, i;
++	OSArray *list;
++
++	/* the list is read only while the generation stays the same */
++	for (int tries = 0; tries < 4; tries++) {
++		gen = rd(WR_GEN);
++		count = rd(WR_COUNT);
++		list = OSArray::withCapacity(count ? count : 1);
++		if (list == NULL) {
++			return;
++		}
++		for (i = 0; i < count; i++) {
++			wr(WR_INDEX, i);
++			uint32_t len = rd(WR_SSID_LEN);
++			char ssid[33] = {};
++			uint32_t sec = rd(WR_SECURITY);
++			uint64_t bssid = ((uint64_t)(rd(WR_BSSID_HI) & 0xffff) << 32) | rd(WR_BSSID_LO);
++			char mac[18];
++			OSDictionary *d = OSDictionary::withCapacity(6);
++
++			if (len > 32) {
++				len = 32;
++			}
++			for (uint32_t w = 0; w < len; w += 4) {
++				uint32_t v = rd(WR_SSID + w);
++				for (uint32_t b = 0; b < 4 && w + b < len; b++) {
++					ssid[w + b] = (char)(v >> (8 * b));
++				}
++			}
++			snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
++			    (unsigned)(bssid >> 40) & 0xff, (unsigned)(bssid >> 32) & 0xff,
++			    (unsigned)(bssid >> 24) & 0xff, (unsigned)(bssid >> 16) & 0xff,
++			    (unsigned)(bssid >> 8) & 0xff, (unsigned)bssid & 0xff);
++			if (d == NULL) {
++				break;
++			}
++			d->setObject("SSID", OSString::withCString(ssid));
++			d->setObject("BSSID", OSString::withCString(mac));
++			d->setObject("Security", OSString::withCString(qemuvm_wifi_sec[sec & 3]));
++			d->setObject("Channel", OSNumber::withNumber(rd(WR_CHANNEL), 32));
++			d->setObject("RSSI", OSNumber::withNumber((uint64_t)(int32_t)rd(WR_RSSI), 32));
++			d->setObject("Bars", OSNumber::withNumber(rd(WR_BARS), 32));
++			list->setObject(d);
++			d->release();
++		}
++		if (rd(WR_GEN) == gen) {
++			break;
++		}
++		list->release();
++		list = NULL;
++	}
++	if (list == NULL) {
++		return; /* changing too fast; the next poll tries again */
++	}
++	setProperty("Networks", list);
++	list->release();
++	setProperty("RadioOn", rd(WR_RADIO) != 0);
++	setProperty("Generation", gen, 32);
++	fGen = gen;
++	fPublished = true;
++}
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -19,4 +19,5 @@
+ iokit/Kernel/arm/QemuVMPower.cpp                                  optional iokitcpp
+ # generated from Rust by the virt-power stage script
+ iokit/Kernel/arm/qemuvm_vpower_core.s                             optional iokitcpp
++iokit/Kernel/arm/QemuVMWifi.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/hid/QemuVMHID.cpp                                optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -66,5 +66,10 @@
+     "     'IOClass'         = QemuVMPower;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = QemuVMPower;"
+     "   },"
++    "   {"
++    "     'IOClass'         = QemuVMWifi;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = QemuVMWifi;"
++    "   },"
+     "   {"

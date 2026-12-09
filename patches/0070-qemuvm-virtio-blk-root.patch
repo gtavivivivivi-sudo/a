@@ -1,0 +1,533 @@
+From: iPadOS-Qemu <noreply@localhost>
+Subject: [PATCH] qemuvm: virtio-blk disk /dev/vd0 (virtio-mmio, polled); rd=vd0 roots on it
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 5f3237f..270e022 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -104,6 +104,7 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/qemuvm_vblk.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/qemuvm_vblk.c b/bsd/dev/qemuvm_vblk.c
+new file mode 100644
+index 0000000..45dcca1
+--- /dev/null
++++ b/bsd/dev/qemuvm_vblk.c
+@@ -0,0 +1,251 @@
++/*
++ * QEMUVM disk: /dev/vd0, the first virtio-blk device of QEMU's virt board,
++ * as a BSD block device (like memdev.c, no IOStorageFamily). Boot-arg rd=vd0
++ * roots on it. Polled and serialized: one request in flight, through a static
++ * bounce buffer, so any buf_t works.
++ *
++ * QEMU: -global virtio-mmio.force-legacy=false
++ *       -drive file=root.img,if=none,format=raw,id=vd0
++ *       -device virtio-blk-device,drive=vd0
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/proc.h>
++#include <sys/stat.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <mach/vm_types.h>
++#include <libkern/libkern.h>
++#include <miscfs/devfs/devfs.h>
++
++#include <dev/qemuvm_vblk_core.h>
++
++#define VBLK_BOUNCE		(64 * 1024)
++#define VBLK_TIMEOUT_US		(10 * 1000 * 1000)
++
++dev_t qemuvm_vblk_root(void);
++
++/* osfmk exports whose headers are not visible to BSD code */
++extern addr64_t kvtophys(vm_offset_t va);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/* static kernel memory: physically contiguous */
++static uint8_t vblk_queue_page[4096] __attribute__((aligned(4096)));
++static uint8_t vblk_bounce[VBLK_BOUNCE] __attribute__((aligned(4096)));
++
++static struct vblk vblk0;
++static uint32_t vblk_secsize = DEV_BSIZE;
++static int vblk_dead;
++
++static LCK_GRP_DECLARE(vblk_lck_grp, "qemuvm_vblk");
++static LCK_MTX_DECLARE(vblk_lock, &vblk_lck_grp);
++
++/* with vblk_lock held */
++static int
++vblk_request(uint32_t type, uint64_t sector, uint32_t len)
++{
++	int status;
++
++	if (vblk_dead) {
++		return EIO;
++	}
++	vblk_submit(&vblk0, type, sector, (uint64_t)kvtophys((vm_offset_t)vblk_bounce), len);
++	for (uint32_t waited = 0; (status = vblk_poll(&vblk0)) < 0; waited++) {
++		if (waited >= VBLK_TIMEOUT_US) {
++			printf("qemuvm_vblk: request timed out, disk disabled\n");
++			vblk_dead = 1;	/* the device may still own the buffers */
++			return EIO;
++		}
++		delay(1);
++	}
++	if (status != 0) {
++		printf("qemuvm_vblk: type %u sector %llu: status %d\n", type, sector, status);
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++vblk_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++vblk_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++vblk_strategy(struct buf *bp)
++{
++	uint64_t size = vblk0.capacity * DEV_BSIZE;
++	uint64_t off = (uint64_t)buf_blkno(bp) * vblk_secsize;
++	uint32_t count = buf_count(bp), done = 0;
++	int isread = (buf_flags(bp) & B_READ) != 0;
++	caddr_t va;
++	int error = 0;
++
++	buf_setresid(bp, count);
++	if (off >= size) {
++		if (off != size) {
++			buf_seterror(bp, EINVAL);
++		}
++		buf_biodone(bp);
++		return;
++	}
++	if (count > size - off) {
++		count = (uint32_t)(size - off);
++		buf_setcount(bp, count);
++	}
++	if ((off % DEV_BSIZE) || (count % DEV_BSIZE)) {
++		buf_seterror(bp, EINVAL);
++		buf_biodone(bp);
++		return;
++	}
++	if (!isread && (vblk0.features & VBLK_F_RO)) {
++		buf_seterror(bp, EROFS);
++		buf_biodone(bp);
++		return;
++	}
++	if (buf_map(bp, &va)) {
++		buf_seterror(bp, EIO);
++		buf_biodone(bp);
++		return;
++	}
++
++	lck_mtx_lock(&vblk_lock);
++	while (done < count) {
++		uint32_t n = MIN(count - done, VBLK_BOUNCE);
++
++		if (!isread) {
++			bcopy(va + done, vblk_bounce, n);
++		}
++		error = vblk_request(isread ? VBLK_T_IN : VBLK_T_OUT,
++		    (off + done) / DEV_BSIZE, n);
++		if (error) {
++			break;
++		}
++		if (isread) {
++			bcopy(vblk_bounce, va + done, n);
++		}
++		done += n;
++	}
++	lck_mtx_unlock(&vblk_lock);
++
++	buf_unmap(bp);
++	buf_setresid(bp, buf_count(bp) - done);
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++vblk_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, struct proc *p)
++{
++	uint32_t *f = (uint32_t *)(void *)data;
++	uint64_t *o = (uint64_t *)(void *)data;
++	int error = proc_suser(p);
++
++	if (error) {
++		return error;
++	}
++	switch (cmd) {
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = VBLK_BOUNCE / vblk_secsize;
++		break;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 32;
++		break;
++	case DKIOCGETBLOCKSIZE:
++		*f = vblk_secsize;
++		break;
++	case DKIOCSETBLOCKSIZE:
++		if (*f < DEV_BSIZE || *f > VBLK_BOUNCE || (*f % DEV_BSIZE)) {
++			return EINVAL;
++		}
++		vblk_secsize = *f;
++		break;
++	case DKIOCGETBLOCKCOUNT:
++		*o = vblk0.capacity / (vblk_secsize / DEV_BSIZE);
++		break;
++	case DKIOCISWRITABLE:
++		*f = (vblk0.features & VBLK_F_RO) ? 0 : 1;
++		break;
++	case DKIOCSYNCHRONIZE:
++		if (vblk0.features & VBLK_F_FLUSH) {
++			lck_mtx_lock(&vblk_lock);
++			error = vblk_request(VBLK_T_FLUSH, 0, 0);
++			lck_mtx_unlock(&vblk_lock);
++		}
++		break;
++	default:
++		error = ENOTTY;
++		break;
++	}
++	return error;
++}
++
++static int
++vblk_size(__unused dev_t dev)
++{
++	return (int)vblk_secsize;
++}
++
++static const struct bdevsw vblk_bdevsw = {
++	.d_open     = vblk_open,
++	.d_close    = vblk_close,
++	.d_strategy = vblk_strategy,
++	.d_ioctl    = vblk_ioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = vblk_size,
++	.d_type     = D_DISK,
++};
++
++/* Probe, register /dev/vd0 and return its device number; -1 if there is no disk. */
++dev_t
++qemuvm_vblk_root(void)
++{
++	static dev_t vblk_dev = -1;
++	vm_offset_t regs;
++	unsigned int slot;
++	int major_no, error;
++
++	if (vblk_dev != -1) {
++		return vblk_dev;
++	}
++	regs = ml_io_map(VBLK_MMIO_BASE, VBLK_MMIO_SLOTS * VBLK_MMIO_STRIDE);
++	for (slot = 0; slot < VBLK_MMIO_SLOTS; slot++) {
++		if (vblk_probe((volatile uint8_t *)(regs + slot * VBLK_MMIO_STRIDE))) {
++			break;
++		}
++	}
++	if (slot == VBLK_MMIO_SLOTS) {
++		printf("qemuvm_vblk: no virtio-blk device (is virtio-mmio.force-legacy=false set?)\n");
++		return -1;
++	}
++	error = vblk_init(&vblk0, (volatile uint8_t *)(regs + slot * VBLK_MMIO_STRIDE),
++	    vblk_queue_page, (uint64_t)kvtophys((vm_offset_t)vblk_queue_page));
++	if (error) {
++		printf("qemuvm_vblk: init failed: %d\n", error);
++		return -1;
++	}
++	major_no = bdevsw_add(-1, &vblk_bdevsw);
++	if (major_no < 0) {
++		printf("qemuvm_vblk: bdevsw_add failed\n");
++		return -1;
++	}
++	vblk_dev = makedev(major_no, 0);
++	devfs_make_node(vblk_dev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0600, "vd0");
++	printf("qemuvm_vblk: vd0 in slot %u, %llu sectors%s\n", slot, vblk0.capacity,
++	    (vblk0.features & VBLK_F_RO) ? ", read-only" : "");
++	return vblk_dev;
++}
+diff --git a/bsd/dev/qemuvm_vblk_core.h b/bsd/dev/qemuvm_vblk_core.h
+new file mode 100644
+index 0000000..a772002
+--- /dev/null
++++ b/bsd/dev/qemuvm_vblk_core.h
+@@ -0,0 +1,219 @@
++/*
++ * virtio-blk over virtio-mmio (version 2), polled, one request at a time.
++ * Hardware part only, no kernel headers: the caller passes the mapped
++ * registers and one zeroed, physically contiguous, 4 KB aligned page.
++ */
++#ifndef _QEMUVM_VBLK_CORE_H_
++#define _QEMUVM_VBLK_CORE_H_
++
++#include <stdint.h>
++
++#define VBLK_MMIO_BASE		0x0a000000UL	/* QEMU virt: 32 transports */
++#define VBLK_MMIO_STRIDE	0x200UL
++#define VBLK_MMIO_SLOTS		32
++
++/* register offsets */
++#define VMIO_MAGIC		0x000
++#define VMIO_VERSION		0x004
++#define VMIO_DEVICE_ID		0x008
++#define VMIO_DEV_FEATURES	0x010
++#define VMIO_DEV_FEATURES_SEL	0x014
++#define VMIO_DRV_FEATURES	0x020
++#define VMIO_DRV_FEATURES_SEL	0x024
++#define VMIO_QUEUE_SEL		0x030
++#define VMIO_QUEUE_NUM_MAX	0x034
++#define VMIO_QUEUE_NUM		0x038
++#define VMIO_QUEUE_READY	0x044
++#define VMIO_QUEUE_NOTIFY	0x050
++#define VMIO_INT_STATUS		0x060
++#define VMIO_INT_ACK		0x064
++#define VMIO_STATUS		0x070
++#define VMIO_DESC_LOW		0x080
++#define VMIO_AVAIL_LOW		0x090
++#define VMIO_USED_LOW		0x0a0
++#define VMIO_CONFIG		0x100
++
++#define VMIO_MAGIC_VALUE	0x74726976u	/* "virt" */
++#define VIRTIO_ID_BLOCK		2
++
++#define VSTAT_ACK		1
++#define VSTAT_DRIVER		2
++#define VSTAT_DRIVER_OK		4
++#define VSTAT_FEATURES_OK	8
++#define VSTAT_FAILED		128
++
++#define VBLK_F_RO		(1u << 5)
++#define VBLK_F_FLUSH		(1u << 9)
++#define VIRTIO_F_VERSION_1_HI	(1u << 0)	/* feature bit 32 */
++
++#define VBLK_T_IN		0
++#define VBLK_T_OUT		1
++#define VBLK_T_FLUSH		4
++
++#define VRING_NEXT		1
++#define VRING_WRITE		2
++#define VBLK_QSIZE		8
++
++/* offsets inside the queue page */
++#define VQ_DESC			0	/* 16 * QSIZE */
++#define VQ_AVAIL		256	/* flags, idx, ring[QSIZE] */
++#define VQ_USED			512	/* flags, idx, {id, len}[QSIZE] */
++#define VQ_HDR			1024	/* type, reserved, sector */
++#define VQ_STATUS		1040
++
++struct vblk_desc {
++	uint64_t addr;
++	uint32_t len;
++	uint16_t flags;
++	uint16_t next;
++};
++
++struct vblk {
++	volatile uint8_t *regs;
++	uint8_t  *page;
++	uint64_t  page_pa;
++	uint64_t  capacity;	/* in 512-byte sectors */
++	uint32_t  features;
++	uint16_t  avail_idx;
++};
++
++static inline void
++vblk_barrier(void)
++{
++	__asm__ volatile ("dmb sy" ::: "memory");
++}
++
++static inline uint32_t
++vblk_rd(volatile uint8_t *regs, uint32_t off)
++{
++	return *(volatile uint32_t *)(volatile void *)(regs + off);
++}
++
++static inline void
++vblk_wr(volatile uint8_t *regs, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(volatile void *)(regs + off) = val;
++}
++
++/* 1 if this transport slot holds a modern virtio block device */
++static inline int
++vblk_probe(volatile uint8_t *regs)
++{
++	return vblk_rd(regs, VMIO_MAGIC) == VMIO_MAGIC_VALUE &&
++	       vblk_rd(regs, VMIO_VERSION) == 2 &&
++	       vblk_rd(regs, VMIO_DEVICE_ID) == VIRTIO_ID_BLOCK;
++}
++
++static inline void
++vblk_wr64(volatile uint8_t *regs, uint32_t off, uint64_t val)
++{
++	vblk_wr(regs, off, (uint32_t)val);
++	vblk_wr(regs, off + 4, (uint32_t)(val >> 32));
++}
++
++/* 0 on success, negative on a device that refuses the setup */
++static inline int
++vblk_init(struct vblk *v, volatile uint8_t *regs, void *page, uint64_t page_pa)
++{
++	uint32_t status = VSTAT_ACK | VSTAT_DRIVER;
++
++	v->regs = regs;
++	v->page = (uint8_t *)page;
++	v->page_pa = page_pa;
++	v->avail_idx = 0;
++
++	vblk_wr(regs, VMIO_STATUS, 0);		/* reset */
++	vblk_wr(regs, VMIO_STATUS, VSTAT_ACK);
++	vblk_wr(regs, VMIO_STATUS, status);
++
++	vblk_wr(regs, VMIO_DEV_FEATURES_SEL, 0);
++	v->features = vblk_rd(regs, VMIO_DEV_FEATURES) & (VBLK_F_RO | VBLK_F_FLUSH);
++	vblk_wr(regs, VMIO_DEV_FEATURES_SEL, 1);
++	if (!(vblk_rd(regs, VMIO_DEV_FEATURES) & VIRTIO_F_VERSION_1_HI)) {
++		return -1;
++	}
++	vblk_wr(regs, VMIO_DRV_FEATURES_SEL, 0);
++	vblk_wr(regs, VMIO_DRV_FEATURES, v->features);
++	vblk_wr(regs, VMIO_DRV_FEATURES_SEL, 1);
++	vblk_wr(regs, VMIO_DRV_FEATURES, VIRTIO_F_VERSION_1_HI);
++	status |= VSTAT_FEATURES_OK;
++	vblk_wr(regs, VMIO_STATUS, status);
++	if (!(vblk_rd(regs, VMIO_STATUS) & VSTAT_FEATURES_OK)) {
++		return -2;
++	}
++
++	vblk_wr(regs, VMIO_QUEUE_SEL, 0);
++	if (vblk_rd(regs, VMIO_QUEUE_NUM_MAX) < VBLK_QSIZE) {
++		return -3;
++	}
++	vblk_wr(regs, VMIO_QUEUE_NUM, VBLK_QSIZE);
++	vblk_wr64(regs, VMIO_DESC_LOW, page_pa + VQ_DESC);
++	vblk_wr64(regs, VMIO_AVAIL_LOW, page_pa + VQ_AVAIL);
++	vblk_wr64(regs, VMIO_USED_LOW, page_pa + VQ_USED);
++	vblk_barrier();
++	vblk_wr(regs, VMIO_QUEUE_READY, 1);
++	vblk_wr(regs, VMIO_STATUS, status | VSTAT_DRIVER_OK);
++
++	v->capacity = vblk_rd(regs, VMIO_CONFIG) |
++	    ((uint64_t)vblk_rd(regs, VMIO_CONFIG + 4) << 32);
++	return 0;
++}
++
++/*
++ * Queue one request and notify the device. data_pa/len describe one
++ * physically contiguous buffer (len 0 for a flush).
++ */
++static inline void
++vblk_submit(struct vblk *v, uint32_t type, uint64_t sector, uint64_t data_pa, uint32_t len)
++{
++	struct vblk_desc *d = (struct vblk_desc *)(void *)(v->page + VQ_DESC);
++	volatile uint16_t *avail = (volatile uint16_t *)(void *)(v->page + VQ_AVAIL);
++	volatile uint32_t *hdr = (volatile uint32_t *)(void *)(v->page + VQ_HDR);
++	volatile uint8_t *status = v->page + VQ_STATUS;
++	int n = 1;
++
++	hdr[0] = type;
++	hdr[1] = 0;
++	hdr[2] = (uint32_t)sector;
++	hdr[3] = (uint32_t)(sector >> 32);
++	*status = 0xff;
++
++	d[0].addr = v->page_pa + VQ_HDR;
++	d[0].len = 16;
++	d[0].flags = VRING_NEXT;
++	d[0].next = 1;
++	if (len) {
++		d[n].addr = data_pa;
++		d[n].len = len;
++		d[n].flags = VRING_NEXT | (type == VBLK_T_IN ? VRING_WRITE : 0);
++		d[n].next = (uint16_t)(n + 1);
++		n++;
++	}
++	d[n].addr = v->page_pa + VQ_STATUS;
++	d[n].len = 1;
++	d[n].flags = VRING_WRITE;
++	d[n].next = 0;
++
++	avail[2 + (v->avail_idx % VBLK_QSIZE)] = 0;	/* chain head */
++	vblk_barrier();
++	v->avail_idx++;
++	avail[1] = v->avail_idx;
++	vblk_barrier();
++	vblk_wr(v->regs, VMIO_QUEUE_NOTIFY, 0);
++}
++
++/* -1 while the request is in flight, else the status byte (0 = OK) */
++static inline int
++vblk_poll(struct vblk *v)
++{
++	volatile uint16_t *used = (volatile uint16_t *)(void *)(v->page + VQ_USED);
++
++	if (used[1] != v->avail_idx) {
++		return -1;
++	}
++	vblk_barrier();
++	vblk_wr(v->regs, VMIO_INT_ACK, vblk_rd(v->regs, VMIO_INT_STATUS));
++	return *(volatile uint8_t *)(v->page + VQ_STATUS);
++}
++
++#endif /* _QEMUVM_VBLK_CORE_H_ */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 5219fb0..4b34e2d 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -65,6 +65,9 @@ extern dev_t mdevlookup(int devid);
+ extern void mdevremoveall(void);
+ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+ extern void di_root_ramfile(IORegistryEntry * entry);
++#if defined(ARM64_BOARD_CONFIG_QEMUVM)
++extern dev_t qemuvm_vblk_root(void);
++#endif
+ extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize);
+ extern boolean_t cpuid_vmm_present(void);
+ 
+@@ -766,6 +769,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_QEMUVM)
++	/* rd=vd0: the virtio-blk disk (bsd/dev/qemuvm_vblk.c) */
++	if (strncmp(rdBootVar, "vd0", 4) == 0) {
++		OSSafeReleaseNULL(matching);
++		*root = qemuvm_vblk_root();
++		if (*root == (dev_t)-1) {
++			panic("IOFindBSDRoot: rd=vd0 but there is no usable virtio-blk device");
++		}
++		strlcpy(rootName, "vd0", rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //

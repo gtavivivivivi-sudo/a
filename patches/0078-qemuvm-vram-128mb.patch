@@ -1,0 +1,164 @@
+From: iPadOS-Cappu <noreply@localhost>
+Subject: [PATCH] qemuvm: 128 MiB video memory taken from RAM, backing pool for 3D resources
+
+diff --git a/iokit/Kernel/arm/QemuVMFramebuffer.cpp b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+index c419852..3c8415b 100644
+--- a/iokit/Kernel/arm/QemuVMFramebuffer.cpp
++++ b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+@@ -1258,7 +1258,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+  */
+ #define QEMUVM_GL_MAX_RES      32
+ #define QEMUVM_GL_MAX_CTX      8
+-#define QEMUVM_GL_MAX_BACKING  (64u * 1024 * 1024)
++#define QEMUVM_GL_MAX_BACKING  (64u * 1024 * 1024)      /* one resource; all together at most the video memory pool */
+ #define QEMUVM_GL_SUBMIT_MAX   (64u * 1024)
+ #define QEMUVM_VGPU_CMD_RES_UNREF       0x0102
+ #define QEMUVM_VGPU_CMD_GET_CAPSET_INFO 0x0108
+@@ -1317,6 +1317,75 @@ qemuvm_vgl_set_scanout(uint32_t res, uint32_t w, uint32_t h)
+ 	return qemuvm_vgl_nodata(c, sizeof(c));
+ }
+ 
++/*
++ * Video memory: 128 MiB of the guest's 4 GiB, taken out of the kernel RAM (the ADT gives the
++ * kernel 4 GiB minus this). It starts with the panel framebuffer; the rest, up to the last
++ * 64 KiB (fw_cfg scratch of tools/qemu-vm.py), is the pool for the backing stores of the 3D
++ * resources. Same constants as QEMU_FB / QEMU_VRAM_SIZE in tools/mkadt_qemuvm.py.
++ */
++#define QEMUVM_VRAM_BASE        0x140000000ULL
++#define QEMUVM_VRAM_SIZE        0x8000000ULL
++#define QEMUVM_VRAM_TAIL        0x10000ULL
++#define QEMUVM_VRAM_ALIGN       0x10000ULL
++#define QEMUVM_VRAM_BLOCKS      64
++
++struct qemuvm_vram_block {
++	uint64_t pa;
++	uint64_t len;
++};
++static struct qemuvm_vram_block qemuvm_vram_blk[QEMUVM_VRAM_BLOCKS];
++
++/* First fit, under qemuvm_vgl_lock; the physical address of len bytes (0 = no room) */
++static uint64_t
++qemuvm_vram_alloc(uint64_t len)
++{
++	uint64_t fb = (uint64_t)qemuvm_vgpu_w * qemuvm_vgpu_h * 4;
++	uint64_t start = QEMUVM_VRAM_BASE + ((fb + QEMUVM_VRAM_ALIGN - 1) & ~(QEMUVM_VRAM_ALIGN - 1));
++	uint64_t end = QEMUVM_VRAM_BASE + QEMUVM_VRAM_SIZE - QEMUVM_VRAM_TAIL;
++	uint64_t cand = start;
++	int free_slot = -1;
++
++	len = (len + QEMUVM_VRAM_ALIGN - 1) & ~(QEMUVM_VRAM_ALIGN - 1);
++	IOLockLock(qemuvm_vgl_lock);
++	for (int i = 0; i < QEMUVM_VRAM_BLOCKS && free_slot < 0; i++) {
++		if (qemuvm_vram_blk[i].len == 0) {
++			free_slot = i;
++		}
++	}
++	bool moved = free_slot >= 0;
++	while (moved && cand + len <= end) {
++		moved = false;
++		for (int i = 0; i < QEMUVM_VRAM_BLOCKS; i++) {
++			uint64_t bs = qemuvm_vram_blk[i].pa, be = bs + qemuvm_vram_blk[i].len;
++			if (qemuvm_vram_blk[i].len != 0 && cand < be && cand + len > bs) {
++				cand = be;
++				moved = true;
++			}
++		}
++	}
++	uint64_t pa = 0;
++	if (free_slot >= 0 && cand + len <= end) {
++		qemuvm_vram_blk[free_slot].pa = cand;
++		qemuvm_vram_blk[free_slot].len = len;
++		pa = cand;
++	}
++	IOLockUnlock(qemuvm_vgl_lock);
++	return pa;
++}
++
++static void
++qemuvm_vram_free(uint64_t pa)
++{
++	IOLockLock(qemuvm_vgl_lock);
++	for (int i = 0; i < QEMUVM_VRAM_BLOCKS; i++) {
++		if (qemuvm_vram_blk[i].len != 0 && qemuvm_vram_blk[i].pa == pa) {
++			qemuvm_vram_blk[i].len = 0;
++			break;
++		}
++	}
++	IOLockUnlock(qemuvm_vgl_lock);
++}
++
+ class QemuVMVirtGPU : public IOService {
+ 	OSDeclareDefaultStructors(QemuVMVirtGPU);
+ 
+@@ -1363,7 +1432,8 @@ class QemuVMGLUserClient : public IOUserClient {
+ 
+ 	struct Res {
+ 		uint32_t id;
+-		IOBufferMemoryDescriptor *mem;
++		uint64_t pa;                    /* in the video memory pool */
++		IOMemoryDescriptor *mem;
+ 	};
+ 	Res      fRes[QEMUVM_GL_MAX_RES];
+ 	uint32_t fCtx[QEMUVM_GL_MAX_CTX];
+@@ -1419,6 +1489,7 @@ QemuVMGLUserClient::releaseAll(void)
+ 			c[7] = 0;
+ 			qemuvm_vgl_nodata(c, sizeof(c));
+ 			OSSafeReleaseNULL(fRes[i].mem);
++			qemuvm_vram_free(fRes[i].pa);
+ 			fRes[i].id = 0;
+ 		}
+ 	}
+@@ -1539,15 +1610,24 @@ QemuVMGLUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			ret = kIOReturnNoResources;
+ 			break;
+ 		}
+-		IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::withOptions(
+-			kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryKernelUserShared,
+-			backing, PAGE_SIZE);
++		backing = (backing + 0x3fff) & ~0x3fffu;
++		uint64_t pa = qemuvm_vram_alloc(backing);
++		if (pa == 0) {
++			ret = kIOReturnNoSpace;         /* the 128 MiB video memory is full */
++			break;
++		}
++		IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(pa, backing,
++		    kIODirectionInOut | kIOMemoryTypePhysical64, NULL);
+ 		if (mem == NULL) {
++			qemuvm_vram_free(pa);
+ 			ret = kIOReturnNoMemory;
+ 			break;
+ 		}
+-		bzero(mem->getBytesNoCopy(), backing);
+-		uint64_t pa = mem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++		IOMemoryMap *zero = mem->map();
++		if (zero != NULL) {
++			bzero((void *)zero->getVirtualAddress(), backing);
++			zero->release();
++		}
+ 		uint32_t res = __sync_fetch_and_add(&qemuvm_vgl_next_res, 1);
+ 		uint32_t c[18];
+ 		qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_RES_CREATE_3D, 0, false);
+@@ -1564,12 +1644,14 @@ QemuVMGLUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		a[9] = (uint32_t)(pa >> 32);
+ 		a[10] = backing;
+ 		a[11] = 0;
+-		if (pa == 0 || !qemuvm_vgl_nodata(c, sizeof(c)) || !qemuvm_vgl_nodata(a, sizeof(a))) {
++		if (!qemuvm_vgl_nodata(c, sizeof(c)) || !qemuvm_vgl_nodata(a, sizeof(a))) {
+ 			mem->release();
++			qemuvm_vram_free(pa);
+ 			ret = kIOReturnIOError;
+ 			break;
+ 		}
+ 		fRes[slot].id = res;
++		fRes[slot].pa = pa;
+ 		fRes[slot].mem = mem;
+ 		out[0] = res;
+ 		out[1] = (uint64_t)slot;
+@@ -1585,6 +1667,7 @@ QemuVMGLUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 				c[7] = 0;
+ 				qemuvm_vgl_nodata(c, sizeof(c));
+ 				OSSafeReleaseNULL(fRes[i].mem);
++				qemuvm_vram_free(fRes[i].pa);
+ 				fRes[i].id = 0;
+ 				ret = kIOReturnSuccess;
+ 				break;

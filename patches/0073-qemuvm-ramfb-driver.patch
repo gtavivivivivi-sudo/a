@@ -1,0 +1,133 @@
+From: iPadOS-Cappu <noreply@localhost>
+Subject: [PATCH] qemuvm: ramfb driver in AppleCLCD::start (fw_cfg DMA from the guest, no gdb stub needed)
+
+diff --git a/iokit/Kernel/arm/QemuVMFramebuffer.cpp b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+index 01829be..c8a606f 100644
+--- a/iokit/Kernel/arm/QemuVMFramebuffer.cpp
++++ b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+@@ -246,6 +246,113 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++/*
++ * ramfb driver. QEMU's ramfb shows a framebuffer only after the guest tells it
++ * where the pixels are, through the fw_cfg file "etc/ramfb" (what firmware does
++ * on a PC). Until now tools/qemu-vm.py did it through the gdb stub; this does it
++ * from the kernel, over fw_cfg DMA, so any QEMU window works on a normal run.
++ * QEMU virt: fw_cfg MMIO at 0x09020000, selector +0x08, DMA address +0x10
++ * (64 bit, big endian; the write of the low word at +0x14 starts the transfer).
++ * Boot-arg qemuvm_ramfb=0 turns it off. A machine without ramfb is not an error.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" addr64_t kvtophys(vm_offset_t va);
++
++#define QEMUVM_FWCFG_PHYS       0x09020000ULL
++#define QEMUVM_FWCFG_SIZE       0x4000
++#define QEMUVM_FWCFG_DMA_HI     0x10
++#define QEMUVM_FWCFG_DMA_LO     0x14
++#define QEMUVM_FWCFG_FILE_DIR   0x19
++#define QEMUVM_FWCFG_DMA_ERROR  0x01
++#define QEMUVM_FWCFG_DMA_READ   0x02
++#define QEMUVM_FWCFG_DMA_SELECT 0x08
++#define QEMUVM_FWCFG_DMA_WRITE  0x10
++#define QEMUVM_FWCFG_MAX_FILES  32
++#define QEMUVM_RAMFB_FOURCC     0x34325258      /* 'XR24' = XRGB8888, bytes B G R X */
++
++struct qemuvm_fwcfg_dma_cmd {
++	uint32_t control;
++	uint32_t length;
++	uint64_t address;
++};
++
++static struct qemuvm_fwcfg_dma_cmd qemuvm_fwcfg_cmd __attribute__((aligned(16)));
++static uint8_t qemuvm_fwcfg_buf[4 + QEMUVM_FWCFG_MAX_FILES * 64] __attribute__((aligned(64)));
++
++static bool
++qemuvm_fwcfg_dma(volatile uint8_t *regs, uint32_t control, uint32_t length)
++{
++	volatile struct qemuvm_fwcfg_dma_cmd *cmd = &qemuvm_fwcfg_cmd;
++	uint64_t cmd_pa = (uint64_t)kvtophys((vm_offset_t)&qemuvm_fwcfg_cmd);
++
++	cmd->control = __builtin_bswap32(control);
++	cmd->length = __builtin_bswap32(length);
++	cmd->address = __builtin_bswap64((uint64_t)kvtophys((vm_offset_t)qemuvm_fwcfg_buf));
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(regs + QEMUVM_FWCFG_DMA_HI) = __builtin_bswap32((uint32_t)(cmd_pa >> 32));
++	*(volatile uint32_t *)(regs + QEMUVM_FWCFG_DMA_LO) = __builtin_bswap32((uint32_t)cmd_pa);
++	for (int i = 0; i < 100000; i++) {
++		__asm__ volatile ("dsb sy" ::: "memory");
++		uint32_t left = __builtin_bswap32(cmd->control);
++		if (left == 0) {
++			return true;
++		}
++		if (left & QEMUVM_FWCFG_DMA_ERROR) {
++			return false;
++		}
++		IODelay(1);
++	}
++	return false;
++}
++
++static bool
++qemuvm_ramfb_enable(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t stride)
++{
++	volatile uint8_t *regs = (volatile uint8_t *)ml_io_map((vm_offset_t)QEMUVM_FWCFG_PHYS, QEMUVM_FWCFG_SIZE);
++	if (regs == NULL) {
++		return false;
++	}
++	uint32_t dir_select = (QEMUVM_FWCFG_FILE_DIR << 16) | QEMUVM_FWCFG_DMA_SELECT | QEMUVM_FWCFG_DMA_READ;
++	if (!qemuvm_fwcfg_dma(regs, dir_select, 4)) {
++		return false;
++	}
++	uint32_t count = __builtin_bswap32(*(uint32_t *)qemuvm_fwcfg_buf);
++	if (count > QEMUVM_FWCFG_MAX_FILES) {
++		count = QEMUVM_FWCFG_MAX_FILES;
++	}
++	if (!qemuvm_fwcfg_dma(regs, dir_select, 4 + count * 64)) {
++		return false;
++	}
++	/* entry: u32 size, u16 select, u16 reserved, char name[56], all big endian */
++	int key = -1;
++	for (uint32_t i = 0; i < count; i++) {
++		const uint8_t *e = qemuvm_fwcfg_buf + 4 + i * 64;
++		static const char name[] = "etc/ramfb";
++		bool same = true;
++		for (uint32_t j = 0; j < sizeof(name); j++) {
++			if (e[8 + j] != (uint8_t)name[j]) {
++				same = false;
++				break;
++			}
++		}
++		if (same) {
++			key = (e[4] << 8) | e[5];
++			break;
++		}
++	}
++	if (key < 0) {
++		return false;   /* no -device ramfb */
++	}
++	uint8_t *cfg = qemuvm_fwcfg_buf;
++	*(uint64_t *)(cfg + 0) = __builtin_bswap64(fb_phys);
++	*(uint32_t *)(cfg + 8) = __builtin_bswap32(QEMUVM_RAMFB_FOURCC);
++	*(uint32_t *)(cfg + 12) = 0;
++	*(uint32_t *)(cfg + 16) = __builtin_bswap32(width);
++	*(uint32_t *)(cfg + 20) = __builtin_bswap32(height);
++	*(uint32_t *)(cfg + 24) = __builtin_bswap32(stride);
++	return qemuvm_fwcfg_dma(regs, ((uint32_t)key << 16) | QEMUVM_FWCFG_DMA_SELECT | QEMUVM_FWCFG_DMA_WRITE, 28);
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -263,6 +370,11 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("QEMUVM FB: no boot framebuffer\n");
+ 		return false;
+ 	}
++	int ramfb = 1;
++	PE_parse_boot_argn("qemuvm_ramfb", &ramfb, sizeof(ramfb));
++	if (ramfb) {
++		IOLog("QEMUVM FB: ramfb %s\n", qemuvm_ramfb_enable(fPhys, fWidth, fHeight, fRowBytes) ? "configured" : "not available");
++	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("qemuvmfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;

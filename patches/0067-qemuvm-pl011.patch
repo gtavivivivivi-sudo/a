@@ -1,0 +1,21 @@
+From: iPadOS-Qemu <noreply@localhost>
+Subject: [PATCH] qemuvm: QEMU virt PL011 serial console (VMAPPLE_UART backend)
+
+diff --git a/pexpert/pexpert/arm64/QEMUVM.h b/pexpert/pexpert/arm64/QEMUVM.h
+index 28c6b7e..01e3979 100644
+--- a/pexpert/pexpert/arm64/QEMUVM.h
++++ b/pexpert/pexpert/arm64/QEMUVM.h
+@@ -45,6 +45,13 @@
+  */
+ #define QEMUVM_GICV2               1
+ 
++/*
++ * QEMU virt console: the PL011 at 0x09000000, driven by XNU's own VMAPPLE
++ * PL011 backend (pe_serial.c). It probes the ADT node /arm-io/uart0, which
++ * only mkadt_qemuvm.py --qemu emits; without the node nothing is touched.
++ */
++#define VMAPPLE_UART              1
++
+ #ifndef ASSEMBLER
+ #define PLATFORM_PANIC_LOG_DISABLED
+ #endif /* ! ASSEMBLER */

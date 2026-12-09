@@ -1,0 +1,124 @@
+--- a/iokit/Kernel/arm/QemuVMFramebuffer.cpp
++++ b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+@@ -61,7 +61,17 @@
+ #define QEMUVM_FB_NOTIFY_TYPES           8
+ #define QEMUVM_FB_NOTIFY_VSYNC           5
+ #define QEMUVM_FB_VSYNC_US               16667
+-#define QEMUVM_FB_DOT_PITCH              395     /* ppi, 6.67" 1080x2400 */
++#define QEMUVM_FB_DOT_PITCH              264     /* ppi, as the iPad 7 panel */
++/*
++ * The iOS userland only has status bar / layout data for real device
++ * screens (UIKit: "No status bar visual provider for screen", the red
++ * rdar://45025538 bar for an unknown point size). The display is therefore
++ * presented as the iPad 7 panel, 1620x2160 (810x1080 points @2x), and the
++ * centered physical framebuffer part of it is shown on that panel.
++ * Boot-arg qemuvmfb_native=1 presents the real panel size instead.
++ */
++#define QEMUVM_FB_LOGICAL_W              1620
++#define QEMUVM_FB_LOGICAL_H              2160
+ #define QEMUVM_FB_FORMAT_BGRA            0x42475241
+ 
+ class IOMobileFramebuffer : public IOService {
+@@ -84,6 +94,8 @@
+ public:
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
++	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
++	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	QemuVMSurface *fSurface;         /* the panel memory as an IOSurface */
+@@ -144,6 +156,16 @@
+ 		IOLog("QEMUVM FB: no boot framebuffer\n");
+ 		return false;
+ 	}
++	int native = 0;
++	PE_parse_boot_argn("qemuvmfb_native", &native, sizeof(native));
++	fLogicalW = fWidth;
++	fLogicalH = fHeight;
++	if (!native && fWidth <= QEMUVM_FB_LOGICAL_W && fHeight <= QEMUVM_FB_LOGICAL_H) {
++		fLogicalW = QEMUVM_FB_LOGICAL_W;
++		fLogicalH = QEMUVM_FB_LOGICAL_H;
++	}
++	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
++	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = qemuvm_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, QEMUVM_FB_FORMAT_BGRA);
+@@ -169,8 +191,8 @@
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
+-	IOLog("QEMUVM FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
+-	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
++	IOLog("QEMUVM FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
++	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
+ }
+ 
+@@ -309,6 +331,19 @@
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
+ 		}
++		/* Logical (presented) display coordinates -> panel coordinates. */
++		dx -= fOffX;
++		dy -= fOffY;
++		if (dx < 0) {
++			sx -= dx;
++			w += dx;
++			dx = 0;
++		}
++		if (dy < 0) {
++			sy -= dy;
++			h += dy;
++			dy = 0;
++		}
+ 		if (w > (int32_t)s->width - sx) {
+ 			w = (int32_t)s->width - sx;
+ 		}
+@@ -444,8 +479,8 @@
+ 		outCount = 1;
+ 		break;
+ 	case kQemuVMFBGetDisplaySize:
+-		out[0] = fFB->fWidth;
+-		out[1] = fFB->fHeight;
++		out[0] = fFB->fLogicalW;
++		out[1] = fFB->fLogicalH;
+ 		outCount = 2;
+ 		break;
+ 	case kQemuVMFBIsMainDisplay:
+--- a/iokit/Kernel/arm/hid/QemuVMHID.cpp
++++ b/iokit/Kernel/arm/hid/QemuVMHID.cpp
+@@ -359,6 +359,7 @@
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 2; }
+ private:
+ 	IOLock *fLock;
++	int fLogicalW, fLogicalH, fOffX, fOffY;
+ 	bool fDown[QEMUVM_TOUCH_FINGERS];
+ 	IOFixed fX[QEMUVM_TOUCH_FINGERS];
+ 	IOFixed fY[QEMUVM_TOUCH_FINGERS];
+@@ -422,6 +423,12 @@
+ 	if (!fLock || !IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
++	/* The digitizer panel is the iPad 7 screen itself: panel pixels are display pixels. */
++	fLogicalW = 1620;
++	fLogicalH = 2160;
++	fOffX = 0;
++	fOffY = 0;
++	/* same 264 ppi as the display (QEMUVM_FB_DOT_PITCH) */
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(156 << 16), 32);	/* mm, 16.16 */
+@@ -447,8 +454,9 @@
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+-	IOFixed nx = (IOFixed)(((int64_t)x << 16) / 1080);
+-	IOFixed ny = (IOFixed)(((int64_t)y << 16) / 2400);
++	/* Panel pixels -> the presented 1620x2160 display (QemuVMFramebuffer.cpp). */
++	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
++	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);

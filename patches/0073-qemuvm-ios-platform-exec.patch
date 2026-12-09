@@ -1,0 +1,18 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7405,6 +7405,15 @@
+ 				    (int64_t)imgp->ip_arch_offset, "com.apple.private.security.no-sandbox");
+ 			}
+ #endif /* DEBUG || DEVELOPMENT */
++#if defined(ARM64_BOARD_CONFIG_QEMUVM)
++			/*
++			 * QEMUVM: this kernel is built for macOS but runs iOS userland, so every
++			 * iOS binary spawned without a platform attribute (launchd and what it
++			 * starts) is allowed. Needs no boot-arg and no entitlement, and works in
++			 * RELEASE builds too.
++			 */
++			no_sandbox_entitled = TRUE;
++#endif /* ARM64_BOARD_CONFIG_QEMUVM */
+ 			if (!no_sandbox_entitled) {
+ 				signature_failure_reason = os_reason_create(OS_REASON_EXEC,
+ 				    EXEC_EXIT_REASON_WRONG_PLATFORM);

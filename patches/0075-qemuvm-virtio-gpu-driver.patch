@@ -1,0 +1,248 @@
+From: iPadOS-Cappu <noreply@localhost>
+Subject: [PATCH] qemuvm: virtio-gpu 2D scanout driver in AppleCLCD (opt-in qemuvm_gpu=1)
+
+diff --git a/iokit/Kernel/arm/QemuVMFramebuffer.cpp b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+index c8a606f..cee9c60 100644
+--- a/iokit/Kernel/arm/QemuVMFramebuffer.cpp
++++ b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+@@ -353,6 +353,217 @@ qemuvm_ramfb_enable(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
+ 	return qemuvm_fwcfg_dma(regs, ((uint32_t)key << 16) | QEMUVM_FWCFG_DMA_SELECT | QEMUVM_FWCFG_DMA_WRITE, 28);
+ }
+ 
++/*
++ * virtio-gpu 2D driver (opt-in: boot-arg qemuvm_gpu=1, tools/qemu-vm.py --gpu).
++ * One scanout, one resource whose backing is the panel framebuffer itself
++ * (physically contiguous, stride = width * 4). QEMU then shows the picture only
++ * when told to (transfer + flush, native memcpy on the host), instead of
++ * scanning the guest framebuffer on every window refresh as ramfb does.
++ * virtio-mmio version 2 (needs -global virtio-mmio.force-legacy=false), one
++ * control queue, polled, one command at a time, the same way as qemuvm_vblk.
++ */
++#define QEMUVM_VMIO_BASE        0x0a000000ULL
++#define QEMUVM_VMIO_STRIDE      0x200
++#define QEMUVM_VMIO_SLOTS       32
++#define QEMUVM_VMIO_MAGIC       0x000
++#define QEMUVM_VMIO_VERSION     0x004
++#define QEMUVM_VMIO_DEVICE_ID   0x008
++#define QEMUVM_VMIO_DEV_FEAT    0x010
++#define QEMUVM_VMIO_DEV_FEAT_SEL 0x014
++#define QEMUVM_VMIO_DRV_FEAT    0x020
++#define QEMUVM_VMIO_DRV_FEAT_SEL 0x024
++#define QEMUVM_VMIO_QUEUE_SEL   0x030
++#define QEMUVM_VMIO_QUEUE_MAX   0x034
++#define QEMUVM_VMIO_QUEUE_NUM   0x038
++#define QEMUVM_VMIO_QUEUE_READY 0x044
++#define QEMUVM_VMIO_QUEUE_NOTIFY 0x050
++#define QEMUVM_VMIO_INT_STATUS  0x060
++#define QEMUVM_VMIO_INT_ACK     0x064
++#define QEMUVM_VMIO_STATUS      0x070
++#define QEMUVM_VMIO_DESC_LOW    0x080
++#define QEMUVM_VMIO_AVAIL_LOW   0x090
++#define QEMUVM_VMIO_USED_LOW    0x0a0
++#define QEMUVM_VIRTIO_ID_GPU    16
++#define QEMUVM_VGPU_QSIZE       8
++#define QEMUVM_VGPU_Q_AVAIL     256     /* flags, idx, ring[QSIZE] */
++#define QEMUVM_VGPU_Q_USED      512     /* flags, idx, {id, len}[QSIZE] */
++#define QEMUVM_VGPU_Q_CMD       1024    /* command, up to 128 bytes */
++#define QEMUVM_VGPU_Q_RESP      2048    /* response header, 24 bytes */
++#define QEMUVM_VGPU_CMD_CREATE_2D       0x0101
++#define QEMUVM_VGPU_CMD_SET_SCANOUT     0x0103
++#define QEMUVM_VGPU_CMD_FLUSH           0x0104
++#define QEMUVM_VGPU_CMD_TRANSFER_2D     0x0105
++#define QEMUVM_VGPU_CMD_ATTACH_BACKING  0x0106
++#define QEMUVM_VGPU_RESP_OK_NODATA      0x1100
++#define QEMUVM_VGPU_FORMAT_B8G8R8X8     2       /* bytes B G R X = our BGRA framebuffer */
++
++struct qemuvm_vring_desc {
++	uint64_t addr;
++	uint32_t len;
++	uint16_t flags;
++	uint16_t next;
++};
++
++static uint8_t qemuvm_vgpu_page[4096] __attribute__((aligned(4096)));
++static volatile uint8_t *qemuvm_vgpu_regs;
++static uint64_t qemuvm_vgpu_page_pa;
++static uint16_t qemuvm_vgpu_avail_idx;
++static uint32_t qemuvm_vgpu_w, qemuvm_vgpu_h;
++static uint32_t qemuvm_vgpu_failures;
++static bool qemuvm_vgpu_ready;
++
++static inline uint32_t
++qemuvm_vmio_rd(volatile uint8_t *regs, uint32_t off)
++{
++	return *(volatile uint32_t *)(regs + off);
++}
++
++static inline void
++qemuvm_vmio_wr(volatile uint8_t *regs, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(regs + off) = val;
++}
++
++/* One command (little endian words) and its 24-byte response; true if the device answered OK_NODATA */
++static bool
++qemuvm_vgpu_cmd(const uint32_t *cmd, uint32_t len)
++{
++	uint8_t *page = qemuvm_vgpu_page;
++	struct qemuvm_vring_desc *d = (struct qemuvm_vring_desc *)(void *)page;
++	volatile uint16_t *avail = (volatile uint16_t *)(void *)(page + QEMUVM_VGPU_Q_AVAIL);
++	volatile uint16_t *used = (volatile uint16_t *)(void *)(page + QEMUVM_VGPU_Q_USED);
++	volatile uint32_t *resp = (volatile uint32_t *)(void *)(page + QEMUVM_VGPU_Q_RESP);
++
++	memcpy(page + QEMUVM_VGPU_Q_CMD, cmd, len);
++	resp[0] = 0;
++	d[0].addr = qemuvm_vgpu_page_pa + QEMUVM_VGPU_Q_CMD;
++	d[0].len = len;
++	d[0].flags = 1;         /* NEXT */
++	d[0].next = 1;
++	d[1].addr = qemuvm_vgpu_page_pa + QEMUVM_VGPU_Q_RESP;
++	d[1].len = 24;
++	d[1].flags = 2;         /* WRITE */
++	d[1].next = 0;
++	avail[2 + (qemuvm_vgpu_avail_idx % QEMUVM_VGPU_QSIZE)] = 0;
++	__asm__ volatile ("dmb sy" ::: "memory");
++	qemuvm_vgpu_avail_idx++;
++	avail[1] = qemuvm_vgpu_avail_idx;
++	__asm__ volatile ("dmb sy" ::: "memory");
++	qemuvm_vmio_wr(qemuvm_vgpu_regs, QEMUVM_VMIO_QUEUE_NOTIFY, 0);
++	for (int i = 0; i < 200000; i++) {
++		__asm__ volatile ("dmb sy" ::: "memory");
++		if (used[1] == qemuvm_vgpu_avail_idx) {
++			qemuvm_vmio_wr(qemuvm_vgpu_regs, QEMUVM_VMIO_INT_ACK,
++			    qemuvm_vmio_rd(qemuvm_vgpu_regs, QEMUVM_VMIO_INT_STATUS));
++			return resp[0] == QEMUVM_VGPU_RESP_OK_NODATA;
++		}
++		IODelay(5);
++	}
++	return false;
++}
++
++/* Show the whole framebuffer: copy it into the host resource, then present it */
++static void
++qemuvm_vgpu_flush(void)
++{
++	if (!qemuvm_vgpu_ready) {
++		return;
++	}
++	uint32_t c[14] = { QEMUVM_VGPU_CMD_TRANSFER_2D, 0, 0, 0, 0, 0,
++		0, 0, qemuvm_vgpu_w, qemuvm_vgpu_h, 0, 0, 1, 0 };
++	uint32_t f[12] = { QEMUVM_VGPU_CMD_FLUSH, 0, 0, 0, 0, 0,
++		0, 0, qemuvm_vgpu_w, qemuvm_vgpu_h, 1, 0 };
++	if (qemuvm_vgpu_cmd(c, sizeof(c)) && qemuvm_vgpu_cmd(f, sizeof(f))) {
++		qemuvm_vgpu_failures = 0;
++		return;
++	}
++	if (++qemuvm_vgpu_failures >= 3) {
++		qemuvm_vgpu_ready = false;
++		IOLog("QEMUVM GPU: commands fail, virtio-gpu switched off\n");
++	}
++}
++
++static bool
++qemuvm_vgpu_start(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t stride)
++{
++	if (stride != width * 4) {
++		return false;   /* the host resource has stride width * 4 */
++	}
++	volatile uint8_t *base = (volatile uint8_t *)ml_io_map((vm_offset_t)QEMUVM_VMIO_BASE,
++	    QEMUVM_VMIO_SLOTS * QEMUVM_VMIO_STRIDE);
++	if (base == NULL) {
++		return false;
++	}
++	volatile uint8_t *regs = NULL;
++	for (int slot = 0; slot < QEMUVM_VMIO_SLOTS; slot++) {
++		volatile uint8_t *r = base + slot * QEMUVM_VMIO_STRIDE;
++		if (qemuvm_vmio_rd(r, QEMUVM_VMIO_MAGIC) == 0x74726976u &&
++		    qemuvm_vmio_rd(r, QEMUVM_VMIO_VERSION) == 2 &&
++		    qemuvm_vmio_rd(r, QEMUVM_VMIO_DEVICE_ID) == QEMUVM_VIRTIO_ID_GPU) {
++			regs = r;
++			break;
++		}
++	}
++	if (regs == NULL) {
++		return false;   /* no -device virtio-gpu-device, or virtio-mmio.force-legacy not false */
++	}
++	qemuvm_vgpu_regs = regs;
++	qemuvm_vgpu_page_pa = (uint64_t)kvtophys((vm_offset_t)qemuvm_vgpu_page);
++	qemuvm_vgpu_avail_idx = 0;
++	memset(qemuvm_vgpu_page, 0, sizeof(qemuvm_vgpu_page));
++
++	uint32_t status = 1 | 2;        /* ACKNOWLEDGE | DRIVER */
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_STATUS, 0);
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_STATUS, 1);
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_STATUS, status);
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DEV_FEAT_SEL, 1);
++	if (!(qemuvm_vmio_rd(regs, QEMUVM_VMIO_DEV_FEAT) & 1)) {
++		return false;   /* no VIRTIO_F_VERSION_1 */
++	}
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DRV_FEAT_SEL, 0);
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DRV_FEAT, 0);  /* no 3D, no EDID */
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DRV_FEAT_SEL, 1);
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DRV_FEAT, 1);
++	status |= 8;                    /* FEATURES_OK */
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_STATUS, status);
++	if (!(qemuvm_vmio_rd(regs, QEMUVM_VMIO_STATUS) & 8)) {
++		return false;
++	}
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_QUEUE_SEL, 0);
++	if (qemuvm_vmio_rd(regs, QEMUVM_VMIO_QUEUE_MAX) < QEMUVM_VGPU_QSIZE) {
++		return false;
++	}
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_QUEUE_NUM, QEMUVM_VGPU_QSIZE);
++	uint64_t desc = qemuvm_vgpu_page_pa;
++	uint64_t avail = qemuvm_vgpu_page_pa + QEMUVM_VGPU_Q_AVAIL;
++	uint64_t used = qemuvm_vgpu_page_pa + QEMUVM_VGPU_Q_USED;
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DESC_LOW, (uint32_t)desc);
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DESC_LOW + 4, (uint32_t)(desc >> 32));
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_AVAIL_LOW, (uint32_t)avail);
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_AVAIL_LOW + 4, (uint32_t)(avail >> 32));
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_USED_LOW, (uint32_t)used);
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_USED_LOW + 4, (uint32_t)(used >> 32));
++	__asm__ volatile ("dmb sy" ::: "memory");
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_QUEUE_READY, 1);
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_STATUS, status | 4);   /* DRIVER_OK */
++
++	qemuvm_vgpu_w = width;
++	qemuvm_vgpu_h = height;
++	uint32_t create[10] = { QEMUVM_VGPU_CMD_CREATE_2D, 0, 0, 0, 0, 0,
++		1, QEMUVM_VGPU_FORMAT_B8G8R8X8, width, height };
++	uint32_t attach[12] = { QEMUVM_VGPU_CMD_ATTACH_BACKING, 0, 0, 0, 0, 0,
++		1, 1, (uint32_t)fb_phys, (uint32_t)(fb_phys >> 32), stride * height, 0 };
++	uint32_t scanout[12] = { QEMUVM_VGPU_CMD_SET_SCANOUT, 0, 0, 0, 0, 0,
++		0, 0, width, height, 0, 1 };
++	if (!qemuvm_vgpu_cmd(create, sizeof(create)) || !qemuvm_vgpu_cmd(attach, sizeof(attach)) ||
++	    !qemuvm_vgpu_cmd(scanout, sizeof(scanout))) {
++		return false;
++	}
++	qemuvm_vgpu_ready = true;
++	qemuvm_vgpu_flush();
++	return qemuvm_vgpu_ready;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -413,6 +624,11 @@ AppleCLCD::start(IOService *provider)
+ 	if (fBootScreen) {
+ 		qemuvm_draw_logo((uint8_t *)fPixels, fRowBytes, fWidth, fHeight);
+ 	}
++	int gpu = 0;
++	PE_parse_boot_argn("qemuvm_gpu", &gpu, sizeof(gpu));
++	if (gpu) {
++		IOLog("QEMUVM GPU: virtio-gpu %s\n", qemuvm_vgpu_start(fPhys, fWidth, fHeight, fRowBytes) ? "scanout set" : "not available");
++	}
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+@@ -465,6 +681,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->present(rec);
+ 		IOFreeData(rec, QEMUVM_FB_SWAP_REC_SIZE);
+ 	}
++	/* the kernel console and the boot text also draw straight into the panel: show it at the panel cadence */
++	if (qemuvm_vgpu_ready && (count % fb->fFlushTicks) == 0) {
++		qemuvm_vgpu_flush();
++	}
+ 	sender->setTimeoutUS(QEMUVM_FB_VSYNC_US);
+ }
+ 

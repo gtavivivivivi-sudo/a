@@ -1,0 +1,641 @@
+From: iPadOS-Cappu <noreply@localhost>
+Subject: [PATCH] qemuvm: virgl 3D for userland (QemuVMVirtGPU service and QemuVMGLUserClient over virtio-gpu 3D)
+
+diff --git a/iokit/Kernel/arm/QemuVMFramebuffer.cpp b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+index c21d67b..c419852 100644
+--- a/iokit/Kernel/arm/QemuVMFramebuffer.cpp
++++ b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+@@ -39,6 +39,7 @@
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+@@ -411,6 +412,10 @@ static uint16_t qemuvm_vgpu_avail_idx;
+ static uint32_t qemuvm_vgpu_w, qemuvm_vgpu_h;
+ static uint32_t qemuvm_vgpu_failures;
+ static bool qemuvm_vgpu_ready;
++static IOLock *qemuvm_vgpu_lock;
++static bool qemuvm_vgpu_want3d;                 /* boot-arg qemuvm_gpu3d=1 */
++static bool qemuvm_vgpu_virgl;                  /* the device offers VIRGL and we took it */
++static uint64_t qemuvm_vgpu_fence;
+ 
+ static inline uint32_t
+ qemuvm_vmio_rd(volatile uint8_t *regs, uint32_t off)
+@@ -578,8 +583,10 @@ qemuvm_vgpu_init_pci(void)
+ 	if (!(c32[1] & 1)) {
+ 		return false;                           /* no VIRTIO_F_VERSION_1 */
+ 	}
++	c32[0] = 0;                                     /* device_feature_select = 0 */
++	qemuvm_vgpu_virgl = qemuvm_vgpu_want3d && (c32[1] & 1);
+ 	*(volatile uint32_t *)(common + 0x08) = 0;      /* driver_feature_select = 0 */
+-	*(volatile uint32_t *)(common + 0x0c) = 0;      /* no 3D, no EDID */
++	*(volatile uint32_t *)(common + 0x0c) = qemuvm_vgpu_virgl ? 1 : 0;  /* VIRGL only if asked; no EDID */
+ 	*(volatile uint32_t *)(common + 0x08) = 1;
+ 	*(volatile uint32_t *)(common + 0x0c) = 1;      /* VERSION_1 */
+ 	*status = 0xb;                                  /* + FEATURES_OK */
+@@ -609,41 +616,78 @@ qemuvm_vgpu_init_pci(void)
+ 	return true;
+ }
+ 
+-/* One command (little endian words) and its 24-byte response; true if the device answered OK_NODATA */
+-static bool
+-qemuvm_vgpu_cmd(const uint32_t *cmd, uint32_t len)
++
++/*
++ * One command and its response, under the lock. The chain is: command (device reads),
++ * an optional extra buffer (device reads, physically contiguous), response (device writes,
++ * resp_len bytes at least 24). Returns the response type, 0 on a timeout. resp_buf gets
++ * the response bytes (resp_len, may be NULL).
++ */
++static uint32_t
++qemuvm_vgpu_xfer(const void *cmd, uint32_t len, uint64_t extra_pa, uint32_t extra_len,
++    void *resp_buf, uint32_t resp_len)
+ {
+ 	uint8_t *page = qemuvm_vgpu_page;
+ 	struct qemuvm_vring_desc *d = (struct qemuvm_vring_desc *)(void *)page;
+ 	volatile uint16_t *avail = (volatile uint16_t *)(void *)(page + QEMUVM_VGPU_Q_AVAIL);
+ 	volatile uint16_t *used = (volatile uint16_t *)(void *)(page + QEMUVM_VGPU_Q_USED);
+ 	volatile uint32_t *resp = (volatile uint32_t *)(void *)(page + QEMUVM_VGPU_Q_RESP);
++	uint32_t type = 0;
++	int n = 0;
+ 
++	if (len > 1024 || resp_len < 24 || resp_len > 2048) {
++		return 0;
++	}
++	if (qemuvm_vgpu_lock != NULL) {
++		IOLockLock(qemuvm_vgpu_lock);
++	}
+ 	memcpy(page + QEMUVM_VGPU_Q_CMD, cmd, len);
+ 	resp[0] = 0;
+-	d[0].addr = qemuvm_vgpu_page_pa + QEMUVM_VGPU_Q_CMD;
+-	d[0].len = len;
+-	d[0].flags = 1;         /* NEXT */
+-	d[0].next = 1;
+-	d[1].addr = qemuvm_vgpu_page_pa + QEMUVM_VGPU_Q_RESP;
+-	d[1].len = 24;
+-	d[1].flags = 2;         /* WRITE */
+-	d[1].next = 0;
++	d[n].addr = qemuvm_vgpu_page_pa + QEMUVM_VGPU_Q_CMD;
++	d[n].len = len;
++	d[n].flags = 1;         /* NEXT */
++	d[n].next = (uint16_t)(n + 1);
++	n++;
++	if (extra_len != 0) {
++		d[n].addr = extra_pa;
++		d[n].len = extra_len;
++		d[n].flags = 1;
++		d[n].next = (uint16_t)(n + 1);
++		n++;
++	}
++	d[n].addr = qemuvm_vgpu_page_pa + QEMUVM_VGPU_Q_RESP;
++	d[n].len = resp_len;
++	d[n].flags = 2;         /* WRITE */
++	d[n].next = 0;
+ 	avail[2 + (qemuvm_vgpu_avail_idx % QEMUVM_VGPU_QSIZE)] = 0;
+ 	__asm__ volatile ("dmb sy" ::: "memory");
+ 	qemuvm_vgpu_avail_idx++;
+ 	avail[1] = qemuvm_vgpu_avail_idx;
+ 	__asm__ volatile ("dmb sy" ::: "memory");
+ 	qemuvm_vgpu_notify();
+-	for (int i = 0; i < 200000; i++) {
++	for (int i = 0; i < 2000000; i++) {
+ 		__asm__ volatile ("dmb sy" ::: "memory");
+ 		if (used[1] == qemuvm_vgpu_avail_idx) {
+ 			qemuvm_vgpu_ack();
+-			return resp[0] == QEMUVM_VGPU_RESP_OK_NODATA;
++			type = resp[0];
++			if (resp_buf != NULL) {
++				memcpy(resp_buf, (const void *)(page + QEMUVM_VGPU_Q_RESP), resp_len);
++			}
++			break;
+ 		}
+ 		IODelay(5);
+ 	}
+-	return false;
++	if (qemuvm_vgpu_lock != NULL) {
++		IOLockUnlock(qemuvm_vgpu_lock);
++	}
++	return type;
++}
++
++/* A command without data; true if the device answered OK_NODATA */
++static bool
++qemuvm_vgpu_cmd(const uint32_t *cmd, uint32_t len)
++{
++	return qemuvm_vgpu_xfer(cmd, len, 0, 0, NULL, 24) == QEMUVM_VGPU_RESP_OK_NODATA;
+ }
+ 
+ /* Show the whole framebuffer: copy it into the host resource, then present it */
+@@ -702,8 +746,10 @@ qemuvm_vgpu_init_mmio(void)
+ 	if (!(qemuvm_vmio_rd(regs, QEMUVM_VMIO_DEV_FEAT) & 1)) {
+ 		return false;   /* no VIRTIO_F_VERSION_1 */
+ 	}
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DEV_FEAT_SEL, 0);
++	qemuvm_vgpu_virgl = qemuvm_vgpu_want3d && (qemuvm_vmio_rd(regs, QEMUVM_VMIO_DEV_FEAT) & 1);
+ 	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DRV_FEAT_SEL, 0);
+-	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DRV_FEAT, 0);  /* no 3D, no EDID */
++	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DRV_FEAT, qemuvm_vgpu_virgl ? 1 : 0);  /* VIRGL only if asked; no EDID */
+ 	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DRV_FEAT_SEL, 1);
+ 	qemuvm_vmio_wr(regs, QEMUVM_VMIO_DRV_FEAT, 1);
+ 	status |= 8;                    /* FEATURES_OK */
+@@ -738,6 +784,12 @@ qemuvm_vgpu_start(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t st
+ 	if (stride != width * 4) {
+ 		return false;   /* the host resource has stride width * 4 */
+ 	}
++	if (qemuvm_vgpu_lock == NULL) {
++		qemuvm_vgpu_lock = IOLockAlloc();
++	}
++	int want3d = 0;
++	PE_parse_boot_argn("qemuvm_gpu3d", &want3d, sizeof(want3d));
++	qemuvm_vgpu_want3d = want3d != 0;
+ 	if (!qemuvm_vgpu_init_mmio() && !qemuvm_vgpu_init_pci()) {
+ 		return false;   /* no virtio-gpu device (is virtio-mmio.force-legacy=false set for mmio?) */
+ 	}
+@@ -758,6 +810,8 @@ qemuvm_vgpu_start(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t st
+ 	return qemuvm_vgpu_ready;
+ }
+ 
++static void qemuvm_vgl_publish(IOService *parent);
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -822,6 +876,9 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("qemuvm_gpu", &gpu, sizeof(gpu));
+ 	if (gpu) {
+ 		IOLog("QEMUVM GPU: virtio-gpu %s\n", qemuvm_vgpu_start(fPhys, fWidth, fHeight, fRowBytes) ? "scanout set" : "not available");
++		if (qemuvm_vgpu_ready && qemuvm_vgpu_virgl) {
++			qemuvm_vgl_publish(this);
++		}
+ 	}
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -1179,4 +1236,465 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	}
+ 	return ret;
+ }
++/*
++ * virgl 3D for userland: the service "QemuVMVirtGPU" and its user client "QemuVMGLUserClient"
++ * (boot-arg qemuvm_gpu=1 qemuvm_gpu3d=1, QEMU virtio-gpu-gl-pci or -gl-device with virglrenderer).
++ * The kernel only moves virgl commands: a userland GL library (Mesa virgl for GLES) builds the
++ * command streams. Selectors (IOConnectCallMethod):
++ *   0 GetInfo      in -        out scalars: 1, width, height, capset id, version, size
++ *   1 CtxCreate    in -        out scalar: context id
++ *   2 CtxDestroy   in: ctx
++ *   3 ResCreate    in struct u32[11]: target format bind width height depth array_size last_level
++ *                  nr_samples flags backing_size;  out scalars: resource id, memory slot
++ *                  (IOConnectMapMemory64 with that slot maps the backing store)
++ *   4 ResDestroy   in: resource id
++ *   5 CtxAttach    in: ctx, resource id
++ *   6 Submit       in: ctx;  struct in: virgl command stream (up to 64 KiB)
++ *   7 Transfer     in struct u32[14]: dir (0 to host, 1 from host) ctx res x y z w h d level stride
++ *                  layer_stride offset_lo offset_hi
++ *   8 Present      in: resource id, width, height  (scanout 0 shows that resource; the panel
++ *                  resource comes back when the client closes)
++ *   9 GetCapset    in: id, version, size;  struct out: the capset
++ */
++#define QEMUVM_GL_MAX_RES      32
++#define QEMUVM_GL_MAX_CTX      8
++#define QEMUVM_GL_MAX_BACKING  (64u * 1024 * 1024)
++#define QEMUVM_GL_SUBMIT_MAX   (64u * 1024)
++#define QEMUVM_VGPU_CMD_RES_UNREF       0x0102
++#define QEMUVM_VGPU_CMD_GET_CAPSET_INFO 0x0108
++#define QEMUVM_VGPU_CMD_GET_CAPSET      0x0109
++#define QEMUVM_VGPU_CMD_CTX_CREATE      0x0200
++#define QEMUVM_VGPU_CMD_CTX_DESTROY     0x0201
++#define QEMUVM_VGPU_CMD_CTX_ATTACH      0x0202
++#define QEMUVM_VGPU_CMD_RES_CREATE_3D   0x0204
++#define QEMUVM_VGPU_CMD_TRANSFER_TO     0x0205
++#define QEMUVM_VGPU_CMD_TRANSFER_FROM   0x0206
++#define QEMUVM_VGPU_CMD_SUBMIT_3D       0x0207
++#define QEMUVM_VGPU_RESP_CAPSET_INFO    0x1102
++#define QEMUVM_VGPU_RESP_CAPSET         0x1103
++
++static IOLock *qemuvm_vgl_lock;                         /* ids and the submit buffer */
++static uint32_t qemuvm_vgl_next_res = 2;                /* 1 is the panel */
++static uint32_t qemuvm_vgl_next_ctx = 1;
++static uint8_t qemuvm_vgl_submit_buf[QEMUVM_GL_SUBMIT_MAX] __attribute__((aligned(4096)));
++static uint32_t qemuvm_vgl_scanout_res = 1;
++
++static void
++qemuvm_vgl_hdr(uint32_t *c, uint32_t type, uint32_t ctx, bool fence)
++{
++	c[0] = type;
++	c[1] = fence ? 1 : 0;
++	if (fence) {
++		uint64_t f = __sync_add_and_fetch(&qemuvm_vgpu_fence, 1);
++		c[2] = (uint32_t)f;
++		c[3] = (uint32_t)(f >> 32);
++	} else {
++		c[2] = 0;
++		c[3] = 0;
++	}
++	c[4] = ctx;
++	c[5] = 0;
++}
++
++/* true if the device answered OK_NODATA */
++static bool
++qemuvm_vgl_nodata(const uint32_t *c, uint32_t len)
++{
++	return qemuvm_vgpu_cmd(c, len);
++}
++
++static bool
++qemuvm_vgl_set_scanout(uint32_t res, uint32_t w, uint32_t h)
++{
++	uint32_t c[12];
++	qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_SET_SCANOUT, 0, false);
++	c[6] = 0; c[7] = 0; c[8] = w; c[9] = h; c[10] = 0; c[11] = res;
++	if (!qemuvm_vgl_nodata(c, sizeof(c))) {
++		return false;
++	}
++	qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_FLUSH, 0, false);
++	c[6] = 0; c[7] = 0; c[8] = w; c[9] = h; c[10] = res; c[11] = 0;
++	return qemuvm_vgl_nodata(c, sizeof(c));
++}
++
++class QemuVMVirtGPU : public IOService {
++	OSDeclareDefaultStructors(QemuVMVirtGPU);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(QemuVMVirtGPU, IOService);
++
++bool
++QemuVMVirtGPU::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "QemuVMGLUserClient");
++	setProperty("virgl", true);
++	registerService();
++	return true;
++}
++
++static void
++qemuvm_vgl_publish(IOService *parent)
++{
++	if (qemuvm_vgl_lock == NULL) {
++		qemuvm_vgl_lock = IOLockAlloc();
++	}
++	QemuVMVirtGPU *gl = new QemuVMVirtGPU;
++	if (gl == NULL) {
++		return;
++	}
++	if (gl->init() && gl->attach(parent)) {
++		if (gl->start(parent)) {
++			IOLog("QEMUVM GPU: virgl 3D service published (QemuVMVirtGPU)\n");
++		} else {
++			gl->detach(parent);
++		}
++	}
++	gl->release();
++}
++
++class QemuVMGLUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(QemuVMGLUserClient);
++
++	struct Res {
++		uint32_t id;
++		IOBufferMemoryDescriptor *mem;
++	};
++	Res      fRes[QEMUVM_GL_MAX_RES];
++	uint32_t fCtx[QEMUVM_GL_MAX_CTX];
++	bool     fPresented;
++
++	void releaseAll(void);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(QemuVMGLUserClient, IOUserClient);
++
++bool
++QemuVMGLUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	bzero(fRes, sizeof(fRes));
++	bzero(fCtx, sizeof(fCtx));
++	fPresented = false;
++	return true;
++}
++
++void
++QemuVMGLUserClient::releaseAll(void)
++{
++	if (fPresented) {
++		qemuvm_vgl_set_scanout(1, qemuvm_vgpu_w, qemuvm_vgpu_h);
++		qemuvm_vgl_scanout_res = 1;
++		fPresented = false;
++	}
++	for (int i = 0; i < QEMUVM_GL_MAX_CTX; i++) {
++		if (fCtx[i] != 0) {
++			uint32_t c[6];
++			qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_CTX_DESTROY, fCtx[i], false);
++			qemuvm_vgl_nodata(c, sizeof(c));
++			fCtx[i] = 0;
++		}
++	}
++	for (int i = 0; i < QEMUVM_GL_MAX_RES; i++) {
++		if (fRes[i].id != 0) {
++			uint32_t c[8];
++			qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_RES_UNREF, 0, false);
++			c[6] = fRes[i].id;
++			c[7] = 0;
++			qemuvm_vgl_nodata(c, sizeof(c));
++			OSSafeReleaseNULL(fRes[i].mem);
++			fRes[i].id = 0;
++		}
++	}
++}
++
++IOReturn
++QemuVMGLUserClient::clientClose(void)
++{
++	releaseAll();
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++QemuVMGLUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	if (type >= QEMUVM_GL_MAX_RES || fRes[type].id == 0 || fRes[type].mem == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*options = 0;
++	fRes[type].mem->retain();
++	*memory = fRes[type].mem;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++QemuVMGLUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	IOReturn ret = kIOReturnSuccess;
++	uint64_t out[6] = { 0, 0, 0, 0, 0, 0 };
++	const uint64_t *in = args->scalarInput;
++	uint32_t inCount = args->scalarInputCount;
++	const uint32_t *sin = (const uint32_t *)args->structureInput;
++	uint32_t sinWords = args->structureInputSize / 4;
++
++	if (!qemuvm_vgpu_ready || !qemuvm_vgpu_virgl) {
++		return kIOReturnNotReady;
++	}
++
++	switch (selector) {
++	case 0: {       /* GetInfo */
++		uint32_t c[8];
++		uint32_t r[10];
++		qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_GET_CAPSET_INFO, 0, false);
++		c[6] = 0;
++		c[7] = 0;
++		if (qemuvm_vgpu_xfer(c, sizeof(c), 0, 0, r, 40) != QEMUVM_VGPU_RESP_CAPSET_INFO) {
++			ret = kIOReturnIOError;
++			break;
++		}
++		out[0] = 1;
++		out[1] = qemuvm_vgpu_w;
++		out[2] = qemuvm_vgpu_h;
++		out[3] = r[6];
++		out[4] = r[7];
++		out[5] = r[8];
++		break;
++	}
++	case 1: {       /* CtxCreate */
++		int slot = -1;
++		for (int i = 0; i < QEMUVM_GL_MAX_CTX; i++) {
++			if (fCtx[i] == 0) {
++				slot = i;
++				break;
++			}
++		}
++		if (slot < 0) {
++			ret = kIOReturnNoResources;
++			break;
++		}
++		uint32_t ctx = __sync_fetch_and_add(&qemuvm_vgl_next_ctx, 1);
++		uint32_t c[24];
++		bzero(c, sizeof(c));
++		qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_CTX_CREATE, ctx, false);
++		c[6] = 6;       /* name length */
++		memcpy(&c[8], "qemuvm", 6);
++		if (!qemuvm_vgl_nodata(c, sizeof(c))) {
++			ret = kIOReturnIOError;
++			break;
++		}
++		fCtx[slot] = ctx;
++		out[0] = ctx;
++		break;
++	}
++	case 2: {       /* CtxDestroy */
++		ret = kIOReturnBadArgument;
++		for (int i = 0; inCount >= 1 && i < QEMUVM_GL_MAX_CTX; i++) {
++			if (fCtx[i] != 0 && fCtx[i] == (uint32_t)in[0]) {
++				uint32_t c[6];
++				qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_CTX_DESTROY, fCtx[i], false);
++				qemuvm_vgl_nodata(c, sizeof(c));
++				fCtx[i] = 0;
++				ret = kIOReturnSuccess;
++				break;
++			}
++		}
++		break;
++	}
++	case 3: {       /* ResCreate */
++		if (args->structureInputDescriptor != NULL || sinWords < 11) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		uint32_t backing = sin[10];
++		if (backing == 0 || backing > QEMUVM_GL_MAX_BACKING) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		int slot = -1;
++		for (int i = 0; i < QEMUVM_GL_MAX_RES; i++) {
++			if (fRes[i].id == 0) {
++				slot = i;
++				break;
++			}
++		}
++		if (slot < 0) {
++			ret = kIOReturnNoResources;
++			break;
++		}
++		IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::withOptions(
++			kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryKernelUserShared,
++			backing, PAGE_SIZE);
++		if (mem == NULL) {
++			ret = kIOReturnNoMemory;
++			break;
++		}
++		bzero(mem->getBytesNoCopy(), backing);
++		uint64_t pa = mem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++		uint32_t res = __sync_fetch_and_add(&qemuvm_vgl_next_res, 1);
++		uint32_t c[18];
++		qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_RES_CREATE_3D, 0, false);
++		c[6] = res;
++		for (int i = 0; i < 10; i++) {
++			c[7 + i] = sin[i];      /* target format bind width height depth array_size last_level nr_samples flags */
++		}
++		c[17] = 0;
++		uint32_t a[12];
++		qemuvm_vgl_hdr(a, QEMUVM_VGPU_CMD_ATTACH_BACKING, 0, false);
++		a[6] = res;
++		a[7] = 1;
++		a[8] = (uint32_t)pa;
++		a[9] = (uint32_t)(pa >> 32);
++		a[10] = backing;
++		a[11] = 0;
++		if (pa == 0 || !qemuvm_vgl_nodata(c, sizeof(c)) || !qemuvm_vgl_nodata(a, sizeof(a))) {
++			mem->release();
++			ret = kIOReturnIOError;
++			break;
++		}
++		fRes[slot].id = res;
++		fRes[slot].mem = mem;
++		out[0] = res;
++		out[1] = (uint64_t)slot;
++		break;
++	}
++	case 4: {       /* ResDestroy */
++		ret = kIOReturnBadArgument;
++		for (int i = 0; inCount >= 1 && i < QEMUVM_GL_MAX_RES; i++) {
++			if (fRes[i].id != 0 && fRes[i].id == (uint32_t)in[0]) {
++				uint32_t c[8];
++				qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_RES_UNREF, 0, false);
++				c[6] = fRes[i].id;
++				c[7] = 0;
++				qemuvm_vgl_nodata(c, sizeof(c));
++				OSSafeReleaseNULL(fRes[i].mem);
++				fRes[i].id = 0;
++				ret = kIOReturnSuccess;
++				break;
++			}
++		}
++		break;
++	}
++	case 5: {       /* CtxAttach */
++		if (inCount < 2) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		uint32_t c[8];
++		qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_CTX_ATTACH, (uint32_t)in[0], false);
++		c[6] = (uint32_t)in[1];
++		c[7] = 0;
++		ret = qemuvm_vgl_nodata(c, sizeof(c)) ? kIOReturnSuccess : kIOReturnIOError;
++		break;
++	}
++	case 6: {       /* Submit */
++		uint32_t size = args->structureInputSize;
++		if (inCount < 1 || size == 0 || size > QEMUVM_GL_SUBMIT_MAX || (size & 3) != 0) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		IOLockLock(qemuvm_vgl_lock);
++		bool ok = true;
++		if (args->structureInputDescriptor != NULL) {
++			IOMemoryDescriptor *d = args->structureInputDescriptor;
++			ok = d->prepare() == kIOReturnSuccess;
++			if (ok) {
++				ok = d->readBytes(0, qemuvm_vgl_submit_buf, size) == size;
++				d->complete();
++			}
++		} else {
++			memcpy(qemuvm_vgl_submit_buf, args->structureInput, size);
++		}
++		if (ok) {
++			uint32_t c[8];
++			qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_SUBMIT_3D, (uint32_t)in[0], true);
++			c[6] = size;
++			c[7] = 0;
++			ok = qemuvm_vgpu_xfer(c, sizeof(c), (uint64_t)kvtophys((vm_offset_t)qemuvm_vgl_submit_buf),
++			    size, NULL, 24) == QEMUVM_VGPU_RESP_OK_NODATA;
++		}
++		IOLockUnlock(qemuvm_vgl_lock);
++		ret = ok ? kIOReturnSuccess : kIOReturnIOError;
++		break;
++	}
++	case 7: {       /* Transfer */
++		if (args->structureInputDescriptor != NULL || sinWords < 14) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		uint32_t c[18];
++		qemuvm_vgl_hdr(c, sin[0] ? QEMUVM_VGPU_CMD_TRANSFER_FROM : QEMUVM_VGPU_CMD_TRANSFER_TO, sin[1], true);
++		for (int i = 0; i < 6; i++) {
++			c[6 + i] = sin[3 + i];  /* x y z w h d */
++		}
++		c[12] = sin[12];        /* offset lo */
++		c[13] = sin[13];        /* offset hi */
++		c[14] = sin[2];         /* resource */
++		c[15] = sin[9];         /* level */
++		c[16] = sin[10];        /* stride */
++		c[17] = sin[11];        /* layer stride */
++		ret = qemuvm_vgl_nodata(c, sizeof(c)) ? kIOReturnSuccess : kIOReturnIOError;
++		break;
++	}
++	case 8: {       /* Present */
++		if (inCount < 3) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		if (qemuvm_vgl_set_scanout((uint32_t)in[0], (uint32_t)in[1], (uint32_t)in[2])) {
++			fPresented = true;
++			qemuvm_vgl_scanout_res = (uint32_t)in[0];
++		} else {
++			ret = kIOReturnIOError;
++		}
++		break;
++	}
++	case 9: {       /* GetCapset */
++		uint32_t size = inCount >= 3 ? (uint32_t)in[2] : 0;
++		if (inCount < 3 || size == 0 || size > 2024 || args->structureOutputDescriptor != NULL ||
++		    args->structureOutputSize < size) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		uint32_t c[8];
++		uint8_t r[2048];
++		qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_GET_CAPSET, 0, false);
++		c[6] = (uint32_t)in[0];
++		c[7] = (uint32_t)in[1];
++		if (qemuvm_vgpu_xfer(c, sizeof(c), 0, 0, r, 24 + size) != QEMUVM_VGPU_RESP_CAPSET) {
++			ret = kIOReturnIOError;
++			break;
++		}
++		memcpy(args->structureOutput, r + 24, size);
++		args->structureOutputSize = size;
++		break;
++	}
++	default:
++		ret = kIOReturnUnsupported;
++		break;
++	}
++
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = i < 6 ? out[i] : 0;
++	}
++	return ret;
++}
++
+ #endif /* QEMUVM */

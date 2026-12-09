@@ -1,0 +1,18 @@
+Subject: [PATCH] qemuvm: touch clamp follows the 1620x2160 panel (was 1080x2400)
+
+QemuVMHIDTouch::touch() clamped x to 1079, so after 0055 the right third of the
+iPad 7 screen could not be touched. Clamp to the logical size minus the origin.
+
+--- a/iokit/Kernel/arm/hid/QemuVMHID.cpp
++++ b/iokit/Kernel/arm/hid/QemuVMHID.cpp
+@@ -449,8 +449,8 @@ QemuVMHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= QEMUVM_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	x = x < 0 ? 0 : (x >= fLogicalW - fOffX ? fLogicalW - fOffX - 1 : x);
++	y = y < 0 ? 0 : (y >= fLogicalH - fOffY ? fLogicalH - fOffY - 1 : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];

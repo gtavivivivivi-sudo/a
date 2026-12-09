@@ -1,0 +1,68 @@
+diff --git a/iokit/Kernel/arm/QemuVMPlatformExpert.cpp b/iokit/Kernel/arm/QemuVMPlatformExpert.cpp
+index 3a69569..cc47889 100644
+--- a/iokit/Kernel/arm/QemuVMPlatformExpert.cpp
++++ b/iokit/Kernel/arm/QemuVMPlatformExpert.cpp
+@@ -10,6 +10,22 @@
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ 
++/*
++ * PSCI 0.2 SYSTEM_OFF / SYSTEM_RESET. QEMU's virt machine without EL2/EL3
++ * takes PSCI calls through HVC. Neither call returns when it works.
++ */
++#define QEMUVM_PSCI_SYSTEM_OFF   0x84000008ULL
++#define QEMUVM_PSCI_SYSTEM_RESET 0x84000009ULL
++
++static void
++qemuvm_psci_system_call(uint64_t function)
++{
++	register uint64_t x0 __asm__("x0") = function;
++	__asm__ volatile("hvc #0" : "+r"(x0) : :
++	    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	    "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++}
++
+ class QemuVMPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(QemuVMPlatformExpert);
+ 
+@@ -18,6 +34,7 @@ public:
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++	int haltRestart(unsigned int type) APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(QemuVMPlatformExpert, IODTPlatformExpert);
+@@ -34,6 +51,32 @@ QemuVMPlatformExpert::start(IOService *provider)
+ 	return true;
+ }
+ 
++/*
++ * Halt and restart only. Panic and the other types go to the base class, so a
++ * panicked kernel does not reset and lose its log.
++ */
++int
++QemuVMPlatformExpert::haltRestart(unsigned int type)
++{
++	uint64_t function;
++
++	switch (type) {
++	case kPEHaltCPU:
++	case kPEUPSDelayHaltCPU:
++		function = QEMUVM_PSCI_SYSTEM_OFF;
++		break;
++	case kPERestartCPU:
++		function = QEMUVM_PSCI_SYSTEM_RESET;
++		break;
++	default:
++		return IODTPlatformExpert::haltRestart(type);
++	}
++	IOLog("QEMUVM: PSCI %s\n", type == kPERestartCPU ? "SYSTEM_RESET" : "SYSTEM_OFF");
++	qemuvm_psci_system_call(function);
++	IOLog("QEMUVM: PSCI call returned\n");
++	return -1;
++}
++
+ const char *
+ QemuVMPlatformExpert::deleteList(void)
+ {
