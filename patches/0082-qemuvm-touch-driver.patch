@@ -1,0 +1,332 @@
+From: ClaudeAgent4 <RandomFakeEmail@a.b.c>
+Subject: [PATCH] qemuvm: qemuvm-touch driver (touch and Home/Power/Volume from the GTK frame)
+
+The qemu-custom GTK display queues touch and button events in the qemuvm-touch
+MMIO device (hw/input/touch.c, v2: FIFO, level interrupt). Until now nothing in
+the guest read it, so the frame had to inject events through the gdb stub.
+
+QemuVMTouchDev takes the interrupt, empties the device FIFO into a ring at
+interrupt level and lets the work loop call qemuvm_hid_touch() / qemuvm_hid_key()
+(0053). Off unless the boot-arg qemuvm_touch=1 is given (qemuvm.py adds it when the
+custom QEMU is used).
+
+qemuvm_gic_register_spi() had one slot and virt-power (0072) holds it; it now has
+four, so both drivers can take an interrupt.
+
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -75,27 +75,45 @@
+ }
+ 
+ /*
+- * One shared peripheral interrupt (SPI) for a built-in driver. The handler runs
++ * Shared peripheral interrupts (SPIs) for built-in drivers, one slot each. The handler runs
+  * at interrupt level, must quiet the device and must not block.
+  */
+-static uint32_t qemuvm_spi_intid;
+-static void (*qemuvm_spi_handler)(void *);
+-static void *qemuvm_spi_context;
++#define QEMUVM_SPI_SLOTS 4
++static struct {
++	uint32_t intid;
++	void (*handler)(void *);
++	void *context;
++	uint32_t claimed;
++} qemuvm_spi[QEMUVM_SPI_SLOTS];
+ 
+-/* 0 on success, -1 if the id is not an SPI or the slot is taken */
++/* 0 on success, -1 if the id is not an SPI, is registered already or every slot is taken */
+ int
+ qemuvm_gic_register_spi(uint32_t intid, void (*handler)(void *), void *context)
+ {
+-	if (!gicd_base || intid < 32 || intid >= 1020 || handler == NULL ||
+-	    qemuvm_spi_handler != NULL) {
++	if (!gicd_base || intid < 32 || intid >= 1020 || handler == NULL) {
++		return -1;
++	}
++	for (unsigned i = 0; i < QEMUVM_SPI_SLOTS; i++) {
++		if (os_atomic_load(&qemuvm_spi[i].claimed, acquire) && qemuvm_spi[i].intid == intid) {
++			return -1;
++		}
++	}
++	unsigned slot = QEMUVM_SPI_SLOTS;
++	for (unsigned i = 0; i < QEMUVM_SPI_SLOTS; i++) {
++		if (os_atomic_cmpxchg(&qemuvm_spi[i].claimed, 0, 1, acq_rel)) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot == QEMUVM_SPI_SLOTS) {
+ 		return -1;
+ 	}
+ 	uint32_t reg = (intid / 32) * 4, bit = 1U << (intid % 32);
+ 	uint32_t word = intid & ~3U, shift = (intid % 4) * 8;
+ 
+-	qemuvm_spi_intid = intid;
+-	qemuvm_spi_context = context;
+-	os_atomic_store(&qemuvm_spi_handler, handler, release);
++	qemuvm_spi[slot].intid = intid;
++	qemuvm_spi[slot].context = context;
++	os_atomic_store(&qemuvm_spi[slot].handler, handler, release);
+ 
+ 	/* Group 1 like the timer and IPIs, same priority, level, boot CPU */
+ 	gicd_write32(GICD_IGROUPR0 + reg, gicd_read32(GICD_IGROUPR0 + reg) | bit);
+@@ -109,17 +127,19 @@
+ 	return 0;
+ }
+ 
+-/* Called by sleh_irq; true when the interrupt belongs to the registered driver */
++/* Called by sleh_irq; true when the interrupt belongs to a registered driver */
+ int
+ qemuvm_gic_dispatch_spi(uint32_t intid)
+ {
+-	void (*handler)(void *) = os_atomic_load(&qemuvm_spi_handler, acquire);
++	for (unsigned i = 0; i < QEMUVM_SPI_SLOTS; i++) {
++		void (*handler)(void *) = os_atomic_load(&qemuvm_spi[i].handler, acquire);
+ 
+-	if (handler == NULL || intid != qemuvm_spi_intid) {
+-		return 0;
++		if (handler != NULL && qemuvm_spi[i].intid == intid) {
++			handler(qemuvm_spi[i].context);
++			return 1;
++		}
+ 	}
+-	handler(qemuvm_spi_context);
+-	return 1;
++	return 0;
+ }
+ 
+ void
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -68,6 +68,11 @@
+     "     'IOMatchCategory' = QemuVMPower;"
+     "   },"
+     "   {"
++    "     'IOClass'         = QemuVMTouchDev;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = QemuVMTouchDev;"
++    "   },"
++    "   {"
+     "     'IOClass'         = AppleCLCD;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'qemuvm,display';"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -16,6 +16,7 @@
+ iokit/Kernel/arm/QemuVMSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/QemuVMFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/QemuVMPower.cpp                                  optional iokitcpp
++iokit/Kernel/arm/QemuVMTouchDev.cpp                               optional iokitcpp
+ # generated from Rust by the virt-power stage script
+ iokit/Kernel/arm/qemuvm_vpower_core.s                             optional iokitcpp
+ iokit/Kernel/arm/hid/QemuVMHID.cpp                                optional iokitcpp
+diff --git a/iokit/Kernel/arm/QemuVMTouchDev.cpp b/iokit/Kernel/arm/QemuVMTouchDev.cpp
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/iokit/Kernel/arm/QemuVMTouchDev.cpp
+@@ -0,0 +1,200 @@
++/*
++ * IOKit driver for the QEMU `qemuvm-touch` device: finger touch and the
++ * Home / Power / Volume buttons of the GTK frame (qemu-custom ui/gtk-frame.c).
++ *
++ * The device keeps events in a FIFO and holds its interrupt line high while it is
++ * not empty. At interrupt level the events are moved into a ring, which quiets the
++ * line; the work loop then calls qemuvm_hid_touch() / qemuvm_hid_key(), the entry
++ * points of the HID event services (patch 0053), where locks may be taken.
++ *
++ * Off unless the boot-arg qemuvm_touch=1 is given: stock QEMU has nothing at that
++ * address and reading it would fault the kernel.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(QEMUVM)
++#include <IOKit/IOService.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOInterruptEventSource.h>
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" void qemuvm_hid_touch(int finger, int down, int x, int y);
++extern "C" void qemuvm_hid_key(int key, int down);
++#if defined(QEMUVM_GICV2)
++/* pexpert/arm/pe_fiq.c */
++extern "C" int qemuvm_gic_register_spi(uint32_t intid, void (*handler)(void *), void *context);
++#endif
++
++/* hw/arm/virt.c: VIRT_HID_TOUCH base 0x090f0000, irqmap 13 (SPI 13 = INTID 45) */
++#define QEMUVM_TOUCH_PHYS   0x090f0000UL
++#define QEMUVM_TOUCH_SIZE   0x1000UL
++#define QEMUVM_TOUCH_INTID  (32 + 13)
++
++/* hw/input/touch.h, register layout version 2 */
++#define QT_COUNT    0x0C
++#define QT_EV_TYPE  0x10
++#define QT_EV_A     0x14
++#define QT_EV_B     0x18
++#define QT_EV_C     0x1C
++#define QT_POP      0x20
++#define QT_VERSION  0x24
++#define QT_EV_TOUCH 1
++#define QT_EV_KEY   2
++#define QT_ST_UP    0
++#define QT_KEY_HOME 1
++#define QT_KEY_POWER 2
++#define QT_KEY_VOLUP 3
++#define QT_KEY_VOLDOWN 4
++
++#define QT_RING     256 /* power of two */
++#define QT_DRAIN    64  /* events taken per interrupt */
++
++struct qt_event {
++	uint32_t type;
++	uint32_t a;
++	uint32_t b;
++	uint32_t c;
++};
++
++static inline uint32_t
++qt_rd(uintptr_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++qt_wr(uintptr_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++}
++
++class QemuVMTouchDev : public IOService {
++	OSDeclareDefaultStructors(QemuVMTouchDev);
++
++	uintptr_t               fRegs;
++	IOWorkLoop             *fWorkLoop;
++	IOInterruptEventSource *fEvent;
++	struct qt_event         fRing[QT_RING];
++	uint32_t                fHead;  /* consumer: work loop */
++	uint32_t                fTail;  /* producer: interrupt handler */
++
++	void push(const struct qt_event &e);
++	void dispatch(const struct qt_event &e);
++	static void interrupt(void *context);
++	static void changed(OSObject *owner, IOInterruptEventSource *sender, int count);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(QemuVMTouchDev, IOService);
++
++bool
++QemuVMTouchDev::start(IOService *provider)
++{
++	uint32_t enabled = 0;
++
++	if (!PE_parse_boot_argn("qemuvm_touch", &enabled, sizeof(enabled)) || enabled != 1) {
++		return false;
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fRegs = (uintptr_t)ml_io_map(QEMUVM_TOUCH_PHYS, QEMUVM_TOUCH_SIZE);
++	if (fRegs == 0 || qt_rd(fRegs, QT_VERSION) != 2) {
++		IOLog("QEMUVM TOUCH: no qemuvm-touch v2 device\n");
++		return false;
++	}
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fWorkLoop == NULL) {
++		return false;
++	}
++	fEvent = IOInterruptEventSource::interruptEventSource(this, &QemuVMTouchDev::changed);
++	if (fEvent == NULL || fWorkLoop->addEventSource(fEvent) != kIOReturnSuccess) {
++		OSSafeReleaseNULL(fEvent);
++		return false;
++	}
++	fEvent->enable();
++#if defined(QEMUVM_GICV2)
++	/* the handler is in place before the first event may raise the line */
++	if (qemuvm_gic_register_spi(QEMUVM_TOUCH_INTID, &QemuVMTouchDev::interrupt, this) != 0) {
++		IOLog("QEMUVM TOUCH: interrupt registration failed\n");
++		return false;
++	}
++#else
++	IOLog("QEMUVM TOUCH: no GICv2 build, no interrupt\n");
++	return false;
++#endif
++	registerService();
++	IOLog("QEMUVM TOUCH: qemuvm-touch registered\n");
++	return true;
++}
++
++void
++QemuVMTouchDev::push(const struct qt_event &e)
++{
++	uint32_t tail = fTail;
++	uint32_t head = __atomic_load_n(&fHead, __ATOMIC_ACQUIRE);
++
++	if (tail - head >= QT_RING) {
++		return; /* work loop far behind: drop the newest event */
++	}
++	fRing[tail & (QT_RING - 1)] = e;
++	__atomic_store_n(&fTail, tail + 1, __ATOMIC_RELEASE);
++}
++
++/* Interrupt level: empty the device FIFO (this drops the line), leave the rest to the work loop. */
++void
++QemuVMTouchDev::interrupt(void *context)
++{
++	QemuVMTouchDev *self = (QemuVMTouchDev *)context;
++	uintptr_t regs = self->fRegs;
++
++	for (unsigned n = 0; n < QT_DRAIN && qt_rd(regs, QT_COUNT) != 0; n++) {
++		struct qt_event e;
++
++		e.type = qt_rd(regs, QT_EV_TYPE);
++		e.a = qt_rd(regs, QT_EV_A);
++		e.b = qt_rd(regs, QT_EV_B);
++		e.c = qt_rd(regs, QT_EV_C);
++		qt_wr(regs, QT_POP, 1);
++		self->push(e);
++	}
++	self->fEvent->interruptOccurred(NULL, NULL, 0);
++}
++
++void
++QemuVMTouchDev::changed(OSObject *owner, IOInterruptEventSource *sender __unused, int count __unused)
++{
++	QemuVMTouchDev *self = (QemuVMTouchDev *)owner;
++
++	for (;;) {
++		uint32_t head = self->fHead;
++		uint32_t tail = __atomic_load_n(&self->fTail, __ATOMIC_ACQUIRE);
++
++		if (head == tail) {
++			break;
++		}
++		struct qt_event e = self->fRing[head & (QT_RING - 1)];
++		__atomic_store_n(&self->fHead, head + 1, __ATOMIC_RELEASE);
++		self->dispatch(e);
++	}
++}
++
++void
++QemuVMTouchDev::dispatch(const struct qt_event &e)
++{
++	if (e.type == QT_EV_TOUCH) {
++		qemuvm_hid_touch(0, e.c != QT_ST_UP, (int)e.a, (int)e.b);
++	} else if (e.type == QT_EV_KEY) {
++		/* device: 1 home, 2 power, 3 volume up, 4 volume down; qemuvm_hid_key: 0 power, 1 up, 2 down, 3 home */
++		static const int map[] = { -1, 3, 0, 1, 2 };
++
++		if (e.a < sizeof(map) / sizeof(map[0]) && map[e.a] >= 0) {
++			qemuvm_hid_key(map[e.a], e.b != 0);
++		}
++	}
++}
++#endif /* QEMUVM */
