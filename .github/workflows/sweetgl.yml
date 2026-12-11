@@ -25,14 +25,24 @@ jobs:
           pip install meson ninja mako pyyaml packaging
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Mesa source
+        shell: bash
         run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/sweetgl.log") 2>&1
           mkdir -p research
           git clone --depth 1 --branch "${{ inputs.mesa_tag }}" https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
           (cd research/mesa && patch -p1 < ../../tools/qemuvmgl/mesa.patch)
       - name: Configure Mesa for iOS (virgl)
-        run: sh tools/qemuvmgl/mesa-setup.sh
+        shell: bash
+        run: sh tools/qemuvmgl/mesa-setup.sh 2>&1 | tee -a "$GITHUB_WORKSPACE/sweetgl.log"
       - name: Build sweetgl.dylib
-        run: sh tools/qemuvmgl/build.sh
+        shell: bash
+        run: sh tools/qemuvmgl/build.sh 2>&1 | tee -a "$GITHUB_WORKSPACE/sweetgl.log"
+      - name: Failure summary (annotations are readable through the checks API)
+        if: failure()
+        run: |
+          [ -f sweetgl.log ] || exit 0
+          t=$(tail -n 45 sweetgl.log | cut -c1-260 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+          echo "::error title=sweetgl log tail::$t"
       - uses: actions/upload-artifact@v4
         with:
           name: sweetgl
