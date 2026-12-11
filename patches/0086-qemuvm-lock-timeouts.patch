@@ -1,0 +1,31 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 3192963..e11eb46 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -618,6 +618,26 @@ ml_init_lock_timeout(void)
+ 		os_atomic_store(&TLockTimeOut, lto_abstime >> 1, relaxed);
+ 	} // else take default from MACHINE_TIMEOUT.
+ 
++#if defined(ARM64_BOARD_CONFIG_QEMUVM)
++	/*
++	 * Under TCG the host can leave a vCPU thread stopped for hundreds of milliseconds (host scheduler,
++	 * QEMU main-loop lock held by the display or the serial console). A spinlock held across such a stall
++	 * looks like a hang to the real-hardware panic timeouts (ticket lock 3e6 ticks = 125 ms at 24 MHz):
++	 * the first --cpus 2 userland boot panicked in the scheduler after a 1.4 s wait for the pset lock
++	 * whose owner had already released it. Scale the DEFAULTS by 64; explicit slto_us / tlto_us win.
++	 */
++#define QEMUVM_LOCK_TIMEOUT_SCALE 64
++	if (!PE_parse_boot_argn("slto_us", &slto, sizeof(slto))) {
++		lto_abstime = os_atomic_load(&LockTimeOut, relaxed) * QEMUVM_LOCK_TIMEOUT_SCALE;
++		os_atomic_store(&LockTimeOut, lto_abstime, relaxed);
++		absolutetime_to_nanoseconds(lto_abstime, &lto_timeout_ns);
++		os_atomic_store(&LockTimeOutUsec, lto_timeout_ns / NSEC_PER_USEC, relaxed);
++	}
++	if (!PE_parse_boot_argn("tlto_us", &slto, sizeof(slto))) {
++		os_atomic_store(&TLockTimeOut, os_atomic_load(&TLockTimeOut, relaxed) * QEMUVM_LOCK_TIMEOUT_SCALE, relaxed);
++	}
++#endif
++
+ 	uint64_t mtxspin;
+ 	uint64_t mtx_abstime;
+ 	if (PE_parse_boot_argn("mtxspin", &mtxspin, sizeof(mtxspin))) {
