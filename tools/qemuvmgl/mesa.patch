@@ -1,0 +1,7 @@
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -171,3 +171,3 @@
+ if with_gallium_virgl
+   subdir('winsys/virgl/common')
+-  if not with_platform_windows
++  if not with_platform_windows and host_machine.system() != 'darwin'

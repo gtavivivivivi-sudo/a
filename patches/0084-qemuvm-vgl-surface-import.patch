@@ -1,0 +1,169 @@
+diff --git a/iokit/Kernel/arm/QemuVMFramebuffer.cpp b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+index 7ed77ce..6fe5fab 100644
+--- a/iokit/Kernel/arm/QemuVMFramebuffer.cpp
++++ b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+@@ -1319,11 +1319,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+  *   8 Present      in: resource id, width, height  (scanout 0 shows that resource; the panel
+  *                  resource comes back when the client closes)
+  *   9 GetCapset    in: id, version, size;  struct out: the capset
++ *  10 ResFromSurface  in: IOSurface id, target, format, bind, width, height, flags;  out: resource id,
++ *                  slot (no mapping: the process maps the IOSurface itself), bytesPerRow, offset,
++ *                  width, height. The resource's backing is the pages of the IOSurface, so a
++ *                  Transfer from the host fills the surface and a Transfer to the host uploads it.
+  */
+-#define QEMUVM_GL_MAX_RES      32
+-#define QEMUVM_GL_MAX_CTX      8
++#define QEMUVM_GL_MAX_RES      1024     /* Mesa makes a resource per buffer and texture */
++#define QEMUVM_GL_MAX_CTX      16
+ #define QEMUVM_GL_MAX_BACKING  (64u * 1024 * 1024)      /* one resource; all together at most the video memory pool */
+-#define QEMUVM_GL_SUBMIT_MAX   (64u * 1024)
++#define QEMUVM_GL_SUBMIT_MAX   (272u * 1024)    /* Mesa virgl command buffer: 66560 dwords = 266240 bytes */
+ #define QEMUVM_VGPU_CMD_RES_UNREF       0x0102
+ #define QEMUVM_VGPU_CMD_GET_CAPSET_INFO 0x0108
+ #define QEMUVM_VGPU_CMD_GET_CAPSET      0x0109
+@@ -1496,8 +1500,9 @@ class QemuVMGLUserClient : public IOUserClient {
+ 
+ 	struct Res {
+ 		uint32_t id;
+-		uint64_t pa;                    /* in the video memory pool */
++		uint64_t pa;                    /* in the video memory pool (0 for a surface import) */
+ 		IOMemoryDescriptor *mem;
++		QemuVMSurface *surf;            /* ResFromSurface: the IOSurface whose pages are the backing */
+ 	};
+ 	Res      fRes[QEMUVM_GL_MAX_RES];
+ 	uint32_t fCtx[QEMUVM_GL_MAX_CTX];
+@@ -1553,7 +1558,12 @@ QemuVMGLUserClient::releaseAll(void)
+ 			c[7] = 0;
+ 			qemuvm_vgl_nodata(c, sizeof(c));
+ 			OSSafeReleaseNULL(fRes[i].mem);
+-			qemuvm_vram_free(fRes[i].pa);
++			if (fRes[i].surf != NULL) {
++				fRes[i].surf->release();
++				fRes[i].surf = NULL;
++			} else {
++				qemuvm_vram_free(fRes[i].pa);
++			}
+ 			fRes[i].id = 0;
+ 		}
+ 	}
+@@ -1731,7 +1741,12 @@ QemuVMGLUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 				c[7] = 0;
+ 				qemuvm_vgl_nodata(c, sizeof(c));
+ 				OSSafeReleaseNULL(fRes[i].mem);
+-				qemuvm_vram_free(fRes[i].pa);
++				if (fRes[i].surf != NULL) {
++					fRes[i].surf->release();
++					fRes[i].surf = NULL;
++				} else {
++					qemuvm_vram_free(fRes[i].pa);
++				}
+ 				fRes[i].id = 0;
+ 				ret = kIOReturnSuccess;
+ 				break;
+@@ -1833,6 +1848,106 @@ QemuVMGLUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		args->structureOutputSize = size;
+ 		break;
+ 	}
++	case 10: {      /* ResFromSurface */
++		if (inCount < 7) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		QemuVMSurface *surf = qemuvm_surface_copy((uint32_t)in[0]);
++		if (surf == NULL || surf->memory == NULL) {
++			OSSafeReleaseNULL(surf);
++			ret = kIOReturnNotFound;
++			break;
++		}
++		int slot = -1;
++		for (int i = 0; i < QEMUVM_GL_MAX_RES; i++) {
++			if (fRes[i].id == 0) {
++				slot = i;
++				break;
++			}
++		}
++		struct qemuvm_vgl_ent {
++			uint64_t addr;
++			uint32_t len;
++			uint32_t pad;
++		};
++		struct qemuvm_vgl_ent *ent = slot < 0 ? NULL :
++		    (struct qemuvm_vgl_ent *)IOMallocAligned(16384, 16384);
++		if (ent == NULL) {
++			surf->release();
++			ret = slot < 0 ? kIOReturnNoResources : kIOReturnNoMemory;
++			break;
++		}
++		/* the physical runs of the surface: the virtio-gpu backing is a list of them */
++		uint64_t total = surf->memory->getLength();
++		uint64_t off = 0;
++		uint32_t n = 0;
++		bool ok = total != 0;
++		while (ok && off < total) {
++			IOByteCount seg = 0;
++			addr64_t pa = surf->memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
++			if (pa == 0 || seg == 0) {
++				ok = false;
++				break;
++			}
++			if (seg > total - off) {
++				seg = (IOByteCount)(total - off);
++			}
++			if (n > 0 && ent[n - 1].addr + ent[n - 1].len == pa) {
++				ent[n - 1].len += (uint32_t)seg;
++			} else if (n < 1024) {
++				ent[n].addr = pa;
++				ent[n].len = (uint32_t)seg;
++				ent[n].pad = 0;
++				n++;
++			} else {
++				ok = false;
++			}
++			off += seg;
++		}
++		uint32_t res = ok ? __sync_fetch_and_add(&qemuvm_vgl_next_res, 1) : 0;
++		bool sent = false;
++		if (ok) {
++			uint32_t c[18];
++			qemuvm_vgl_hdr(c, QEMUVM_VGPU_CMD_RES_CREATE_3D, 0, false);
++			c[6] = res;
++			c[7] = (uint32_t)in[1];         /* target */
++			c[8] = (uint32_t)in[2];         /* format */
++			c[9] = (uint32_t)in[3];         /* bind */
++			c[10] = (uint32_t)in[4];        /* width */
++			c[11] = (uint32_t)in[5];        /* height */
++			c[12] = 1;                      /* depth */
++			c[13] = 1;                      /* array size */
++			c[14] = 0;                      /* last level */
++			c[15] = 0;                      /* samples */
++			c[16] = (uint32_t)in[6];        /* flags */
++			c[17] = 0;
++			uint32_t a[8];
++			qemuvm_vgl_hdr(a, QEMUVM_VGPU_CMD_ATTACH_BACKING, 0, false);
++			a[6] = res;
++			a[7] = n;
++			sent = qemuvm_vgl_nodata(c, sizeof(c)) &&
++			    qemuvm_vgpu_xfer(a, sizeof(a), (uint64_t)kvtophys((vm_offset_t)ent), n * 16, NULL, 24) ==
++			    QEMUVM_VGPU_RESP_OK_NODATA;
++		}
++		IOFreeAligned(ent, 16384);
++		if (!sent) {
++			surf->release();
++			ret = ok ? kIOReturnIOError : kIOReturnNoSpace;
++			break;
++		}
++		fRes[slot].id = res;
++		fRes[slot].pa = 0;
++		fRes[slot].mem = NULL;
++		fRes[slot].surf = surf;
++		out[0] = res;
++		out[1] = (uint64_t)slot;
++		out[2] = surf->bytesPerRow;
++		out[3] = surf->offset;
++		out[4] = surf->width;
++		out[5] = surf->height;
++		break;
++	}
+ 	default:
+ 		ret = kIOReturnUnsupported;
+ 		break;

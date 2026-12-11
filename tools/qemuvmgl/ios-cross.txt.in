@@ -1,0 +1,20 @@
+# Template: mesa-setup.sh fills @DEV@ (Xcode developer dir), @SDK@ (iPhoneOS SDK) and @INC@ (this directory).
+# Adapted from joranv1/ios-sailfish tools/sweetgl/ios-cross.txt.
+[binaries]
+c = ['@DEV@/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang', '-arch', 'arm64', '-isysroot', '@SDK@', '-miphoneos-version-min=16.0']
+cpp = ['@DEV@/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++', '-arch', 'arm64', '-isysroot', '@SDK@', '-miphoneos-version-min=16.0']
+objc = ['@DEV@/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang', '-arch', 'arm64', '-isysroot', '@SDK@', '-miphoneos-version-min=16.0']
+ar = '@DEV@/Toolchains/XcodeDefault.xctoolchain/usr/bin/ar'
+strip = '@DEV@/Toolchains/XcodeDefault.xctoolchain/usr/bin/strip'
+pkg-config = 'false'
+
+[built-in options]
+c_args = ['-I@INC@']
+cpp_args = ['-I@INC@']
+
+[host_machine]
+system = 'darwin'
+subsystem = 'ios'
+cpu_family = 'aarch64'
+cpu = 'arm64'
+endian = 'little'

@@ -1,0 +1,46 @@
+diff --git a/bsd/kern/qemuvm_amfi.c b/bsd/kern/qemuvm_amfi.c
+index 601b9fb..ced6e38 100644
+--- a/bsd/kern/qemuvm_amfi.c
++++ b/bsd/kern/qemuvm_amfi.c
+@@ -305,7 +305,32 @@ qemuvm_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 	}
+ }
+ 
++/*
++ * dyld asks the AMFI policy (op 0x5a, amfi_check_dyld_policy_self; arg -> {u64 in_flags; u64 *out_flags})
++ * which DYLD_* variables to honour. Without an answer it honours none, so DYLD_INSERT_LIBRARIES (the
++ * 3D library sweetgl.dylib in backboardd) is ignored. Allow @paths, path variables, fallback paths,
++ * print variables, failed library insertion (a bad dylib must not kill backboardd) and interposing;
++ * not a custom shared cache. The value is the one ios-sailfish uses on the same iOS version.
++ * Other operations fail as before ("no policy").
++ */
++#define QEMUVM_AMFI_DYLD_FLAGS  0x7bull
++
++static int
++qemuvm_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	uint64_t a[2], flags = QEMUVM_AMFI_DYLD_FLAGS;
++
++	if (call != 0x5a) {
++		return ENOPOLICY;
++	}
++	if (copyin(arg, a, sizeof(a)) != 0 || a[1] == 0) {
++		return EFAULT;
++	}
++	return copyout(&flags, (user_addr_t)a[1], sizeof(flags));
++}
++
+ static const struct mac_policy_ops qemuvm_amfi_mac_ops = {
++	.mpo_policy_syscall = qemuvm_amfi_syscall,
+ 	.mpo_vnode_check_signature = qemuvm_amfi_vnode_check_signature,
+ };
+ 
+@@ -360,7 +385,7 @@ static struct mac_policy_conf qemuvm_sandbox_mac_conf = {
+ static mac_policy_handle_t qemuvm_sandbox_mac_handle;
+ 
+ static struct mac_policy_conf qemuvm_amfi_mac_conf = {
+-	.mpc_name = "QEMUVM AMFI",
++	.mpc_name = "AMFI",             /* dyld's __mac_syscall finds the policy by this name */
+ 	.mpc_fullname = "QEMUVM built-in Mobile File Integrity",
+ 	.mpc_ops = &qemuvm_amfi_mac_ops,
+ };

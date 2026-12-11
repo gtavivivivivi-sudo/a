@@ -1,0 +1,41 @@
+name: sweetgl
+# Builds sweetgl.dylib (Mesa virgl + GLES + EAGL frontend + QEMUVM winsys) for iOS 16 on a
+# GitHub macOS runner, the same kind the XNU build uses: Xcode and the iOS SDK are preinstalled.
+# Only started by hand (workflow_dispatch): a Mesa build takes a long time and macOS minutes cost 10x.
+# Result: artifact "sweetgl" (sweetgl.dylib padded to 64 MiB, and the unpadded one).
+# Lives in the public repo a (free macOS minutes); sources mirrored from iPadOS-Qemu tools/qemuvmgl.
+# Status: never run (U).
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_tag:
+        description: Mesa release tag (the one tools/qemuvmgl was checked against is mesa-26.2.8)
+        default: mesa-26.2.8
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install meson ninja mako pyyaml packaging
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Mesa source
+        run: |
+          mkdir -p research
+          git clone --depth 1 --branch "${{ inputs.mesa_tag }}" https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
+          (cd research/mesa && patch -p1 < ../../tools/qemuvmgl/mesa.patch)
+      - name: Configure Mesa for iOS (virgl)
+        run: sh tools/qemuvmgl/mesa-setup.sh
+      - name: Build sweetgl.dylib
+        run: sh tools/qemuvmgl/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sweetgl
+          path: |
+            tools/qemuvmgl/out/sweetgl.dylib
+            tools/qemuvmgl/out/sweetgl-unpadded.dylib
