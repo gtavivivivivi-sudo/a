@@ -102,7 +102,7 @@ diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
 @@ -68,6 +68,11 @@
-     "     'IOMatchCategory' = QemuVMPower;"
+     "     'IOMatchCategory' = QemuVMWifi;"
      "   },"
      "   {"
 +    "     'IOClass'         = QemuVMTouchDev;"
@@ -117,13 +117,13 @@ diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
 @@ -16,6 +16,7 @@
- iokit/Kernel/arm/QemuVMSurface.cpp                                optional iokitcpp
- iokit/Kernel/arm/QemuVMFramebuffer.cpp                            optional iokitcpp
- iokit/Kernel/arm/QemuVMPower.cpp                                  optional iokitcpp
-+iokit/Kernel/arm/QemuVMTouchDev.cpp                               optional iokitcpp
  # generated from Rust by the virt-power stage script
  iokit/Kernel/arm/qemuvm_vpower_core.s                             optional iokitcpp
+ iokit/Kernel/arm/QemuVMWifi.cpp                                   optional iokitcpp
++iokit/Kernel/arm/QemuVMTouchDev.cpp                               optional iokitcpp
  iokit/Kernel/arm/hid/QemuVMHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
 diff --git a/iokit/Kernel/arm/QemuVMTouchDev.cpp b/iokit/Kernel/arm/QemuVMTouchDev.cpp
 new file mode 100644
 index 0000000..1111111
