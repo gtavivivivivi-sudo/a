@@ -83,15 +83,15 @@ jobs:
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1
           # prebuilt tools from conda-forge: Homebrew has no Intel bottles any more
-          curl -fsSL -o "$RUNNER_TEMP/mm" https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64 && chmod +x "$RUNNER_TEMP/mm"
+          curl -fsSL -o "$RUNNER_TEMP/mm" https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-arm64 && chmod +x "$RUNNER_TEMP/mm"
           "$RUNNER_TEMP/mm" create -y -q -r "$RUNNER_TEMP/mr" -p "$RUNNER_TEMP/tools" -c conda-forge bash jq cmake ninja
           mkdir -p "$RUNNER_TEMP/bin"
           for b in bash jq cmake ninja; do ln -sf "$RUNNER_TEMP/tools/bin/$b" "$RUNNER_TEMP/bin/$b"; done
           for b in bash jq cmake ninja; do sudo ln -sf "$RUNNER_TEMP/tools/bin/$b" /usr/local/bin/$b; done  # build.sh resets PATH
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           # gum: prebuilt binary, brew would compile Go from source on Intel
-          curl -fsSL https://github.com/charmbracelet/gum/releases/download/v2.0.2/gum_2.0.2_Darwin_x86_64.tar.gz | tar xz -C "$RUNNER_TEMP"
-          sudo mkdir -p /usr/local/bin && sudo cp "$RUNNER_TEMP/gum_2.0.2_Darwin_x86_64/gum" /usr/local/bin/gum
+          curl -fsSL https://github.com/charmbracelet/gum/releases/download/v2.0.2/gum_2.0.2_Darwin_arm64.tar.gz | tar xz -C "$RUNNER_TEMP"
+          sudo mkdir -p /usr/local/bin && sudo cp "$RUNNER_TEMP/gum_2.0.2_Darwin_arm64/gum" /usr/local/bin/gum
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           sudo mkdir -p /usr/local/bin
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
