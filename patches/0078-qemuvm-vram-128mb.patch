@@ -98,7 +98,7 @@ index c419852..3c8415b 100644
 +		uint64_t pa;                    /* in the video memory pool */
 +		IOMemoryDescriptor *mem;
  	};
- 	Res      fRes[QEMUVM_GL_MAX_RES];
+ 	Res     *fRes;
  	uint32_t fCtx[QEMUVM_GL_MAX_CTX];
 @@ -1419,6 +1489,7 @@ QemuVMGLUserClient::releaseAll(void)
  			c[7] = 0;

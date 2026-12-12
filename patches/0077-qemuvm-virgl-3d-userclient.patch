@@ -306,11 +306,11 @@ index c21d67b..c419852 100644
 +		uint32_t id;
 +		IOBufferMemoryDescriptor *mem;
 +	};
-+	Res      fRes[QEMUVM_GL_MAX_RES];
++	Res     *fRes;
 +	uint32_t fCtx[QEMUVM_GL_MAX_CTX];
 +	bool     fPresented;
 +
-+	void releaseAll(void);
++	void releaseAll(void); void free(void) override { if (fRes) { IOFree(fRes, sizeof(Res) * QEMUVM_GL_MAX_RES); } IOUserClient::free(); }
 +
 +public:
 +	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
@@ -330,7 +330,7 @@ index c21d67b..c419852 100644
 +	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
 +		return false;
 +	}
-+	bzero(fRes, sizeof(fRes));
++	fRes = (Res *)IOMalloc(sizeof(Res) * QEMUVM_GL_MAX_RES); if (!fRes) { return false; } bzero(fRes, sizeof(Res) * QEMUVM_GL_MAX_RES);
 +	bzero(fCtx, sizeof(fCtx));
 +	fPresented = false;
 +	return true;
