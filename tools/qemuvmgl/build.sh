@@ -44,7 +44,7 @@ done
 printf '_sweetgl_init\n_sweetgl_create\n_sweetgl_make_current\n_sweetgl_destroy\n_sweetgl_selftest\n' > "$O/exports.txt"
 xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -dynamiclib -dead_strip \
 	-install_name /usr/lib/sweetgl.dylib -exported_symbols_list "$O/exports.txt" \
-	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/virgl_qemuvm_winsys.o" "$O/qemuvm_sync.o" "$O/eagl.o" "$O/dispatch.o" $(for l in $LIBS; do echo "$B/$l"; done) \
+	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/virgl_qemuvm_winsys.o" "$O/qemuvm_sync.o" "$O/eagl.o" "$O/stubs.o" "$O/dispatch.o" $(for l in $LIBS; do echo "$B/$l"; done) \
 	-framework IOKit -framework CoreFoundation -framework IOSurface -framework OpenGLES -framework CoreGraphics -lobjc -lc++ -lz
 codesign -f -s - "$O/sweetgl.dylib"
 SIZE=$(stat -f %z "$O/sweetgl.dylib")
