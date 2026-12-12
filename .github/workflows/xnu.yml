@@ -87,6 +87,7 @@ jobs:
           "$RUNNER_TEMP/mm" create -y -q -r "$RUNNER_TEMP/mr" -p "$RUNNER_TEMP/tools" -c conda-forge bash jq cmake ninja
           mkdir -p "$RUNNER_TEMP/bin"
           for b in bash jq cmake ninja; do ln -sf "$RUNNER_TEMP/tools/bin/$b" "$RUNNER_TEMP/bin/$b"; done
+          for b in bash jq cmake ninja; do sudo ln -sf "$RUNNER_TEMP/tools/bin/$b" /usr/local/bin/$b; done  # build.sh resets PATH
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           # gum: prebuilt binary, brew would compile Go from source on Intel
           curl -fsSL https://github.com/charmbracelet/gum/releases/download/v2.0.2/gum_2.0.2_Darwin_x86_64.tar.gz | tar xz -C "$RUNNER_TEMP"

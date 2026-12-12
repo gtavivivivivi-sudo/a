@@ -20,7 +20,8 @@ if command -v rustup >/dev/null; then
 fi
 
 # target-cpu=generic: no LSE atomics (see patch 0064); panic=abort: no unwinding
-rustc --edition 2021 --crate-type lib --crate-name qemuvm_vpower --target "$target" \
+rustc_bin=rustc; command -v rustup >/dev/null && rustc_bin=$(rustup which rustc)
+"$rustc_bin" --edition 2021 --crate-type lib --crate-name qemuvm_vpower --target "$target" \
     --emit "asm=$out" -C opt-level=2 -C panic=abort -C target-cpu=generic \
     -C debug-assertions=off -C overflow-checks=off -C debuginfo=0 -D warnings "$src"
 

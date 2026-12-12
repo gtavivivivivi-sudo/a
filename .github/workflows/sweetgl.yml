@@ -25,10 +25,11 @@ jobs:
           pip install meson ninja mako pyyaml packaging
           # prebuilt tools from conda-forge: Homebrew has no Intel bottles any more
           curl -fsSL -o "$RUNNER_TEMP/mm" https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64 && chmod +x "$RUNNER_TEMP/mm"
-          "$RUNNER_TEMP/mm" create -y -q -r "$RUNNER_TEMP/mr" -p "$RUNNER_TEMP/tools" -c conda-forge bison
+          "$RUNNER_TEMP/mm" create -y -q -r "$RUNNER_TEMP/mr" -p "$RUNNER_TEMP/tools" -c conda-forge bison m4
           mkdir -p "$RUNNER_TEMP/bin"
-          for b in bison; do ln -sf "$RUNNER_TEMP/tools/bin/$b" "$RUNNER_TEMP/bin/$b"; done
+          for b in bison m4; do ln -sf "$RUNNER_TEMP/tools/bin/$b" "$RUNNER_TEMP/bin/$b"; done
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "M4=$RUNNER_TEMP/tools/bin/m4" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Mesa source
         shell: bash
