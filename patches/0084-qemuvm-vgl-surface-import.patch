@@ -13,7 +13,7 @@ index 7ed77ce..6fe5fab 100644
   */
 -#define QEMUVM_GL_MAX_RES      32
 -#define QEMUVM_GL_MAX_CTX      8
-+#define QEMUVM_GL_MAX_RES      1024     /* Mesa makes a resource per buffer and texture */
++#define QEMUVM_GL_MAX_RES      896     /* Mesa makes a resource per buffer and texture */
 +#define QEMUVM_GL_MAX_CTX      16
  #define QEMUVM_GL_MAX_BACKING  (64u * 1024 * 1024)      /* one resource; all together at most the video memory pool */
 -#define QEMUVM_GL_SUBMIT_MAX   (64u * 1024)
