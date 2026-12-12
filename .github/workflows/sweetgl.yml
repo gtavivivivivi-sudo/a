@@ -23,6 +23,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           . "$RUNNER_TEMP/venv/bin/activate"
           pip install meson ninja mako pyyaml packaging
+          brew install bison
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Mesa source
         shell: bash
@@ -30,6 +32,9 @@ jobs:
           exec > >(tee -a "$GITHUB_WORKSPACE/sweetgl.log") 2>&1
           mkdir -p research
           git clone -q --depth 1 --branch "${{ inputs.mesa_tag }}" https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
+          d=research/mesa/src/gallium/drivers/virgl/meson.build
+          grep -n -B8 -A3 'libvirgldrm' "$d"
+          sed -i '' 's/libvirgldrm,* *//g' "$d"
           f=research/mesa/src/gallium/meson.build
           sed -i '' "/winsys\/virgl\/common/,+8 s/if not with_platform_windows *$/if not with_platform_windows and host_machine.system() != 'darwin'/" "$f"
           if ! grep -q "system() != 'darwin'" "$f"; then grep -n -A10 'with_gallium_virgl' "$f"; exit 1; fi
