@@ -37,7 +37,7 @@ e = [x for x in cc if x["file"].endswith("state_tracker/st_manager.c")][0]
 print("\n".join(shlex.quote(a) for a in shlex.split(e["command"]) if a.startswith("-D")))
 ' "$B/compile_commands.json" > "$O/mesa-defines.rsp"
 python3 -I "$H/gen-dispatch.py" "$H/ios-dispatch.txt" "$M/include" "$O/bridge.nm" "$O/dispatch.c"
-for f in sweetgl virgl_qemuvm_winsys qemuvm_sync eagl "$O/dispatch"; do
+for f in sweetgl virgl_qemuvm_winsys qemuvm_sync eagl stubs "$O/dispatch"; do
 	case $f in /*) src=$f.c ;; *) src=$H/$f.c ;; esac
 	$CC -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -I"$H" -c "$src" -o "$O/$(basename "$f").o"
 done
