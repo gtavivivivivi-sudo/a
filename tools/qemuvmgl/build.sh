@@ -24,7 +24,9 @@ nm -g "$B/src/mesa/glapi/glapi/libglapi_bridge.a" > "$H/out/bridge.nm"
 CC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0"
 INC="-I$H -I$M/include -I$M/src -I$M/src/mesa -I$M/src/mapi -I$M/src/gallium/include
 	-I$M/src/gallium/auxiliary -I$M/src/gallium/drivers -I$M/src/gallium/winsys -I$M/src/virtio
-	-I$B/src -I$B/src/mesa -I$B/src/mapi"
+	-I$B/src -I$B/src/mesa -I$B/src/mapi
+	-I$B/src/compiler -I$B/src/compiler/nir -I$B/src/util -I$B/src/util/format
+	-I$B/src/gallium/auxiliary -I$M/src/compiler -I$M/src/compiler/nir"
 O=$H/out
 mkdir -p "$O"
 # Mesa's configure-time defines (HAVE_PTHREAD, ...) as the state tracker gets them
