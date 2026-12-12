@@ -82,7 +82,10 @@ jobs:
       - name: Deps
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1
-          brew install jq gum bash cmake ninja
+          brew install jq bash cmake ninja
+          # gum: prebuilt binary, brew would compile Go from source on Intel
+          curl -fsSL https://github.com/charmbracelet/gum/releases/download/v2.0.2/gum_2.0.2_Darwin_x86_64.tar.gz | tar xz -C "$RUNNER_TEMP"
+          sudo mkdir -p /usr/local/bin && sudo cp "$RUNNER_TEMP/gum_2.0.2_Darwin_x86_64/gum" /usr/local/bin/gum
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           sudo mkdir -p /usr/local/bin
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
