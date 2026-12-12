@@ -108,7 +108,7 @@ jobs:
           pick() { grep -a -n -E "$1" xnu-build.log | cut -c1-300 | head -"$2" | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}'; }
           p=$(pick 'Hunk #[0-9]+ FAILED|patch failed|rejected|can.t find file to patch|Skipping patch' 14)
           [ -n "$p" ] && echo "::error title=patch problems::$p"
-          e=$(pick ' error: |\*\*\* \[|ld: |undefined symbol' 16)
+          e=$(pick ' error: |\*\*\* \[|ld: error|undefined symbol|clang: error|BUILD FAILED' 16)
           [ -n "$e" ] && echo "::error title=build errors::$e"
           echo "::notice title=build log::$(wc -l < xnu-build.log) lines"
 

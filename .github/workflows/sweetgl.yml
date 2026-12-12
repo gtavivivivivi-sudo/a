@@ -29,7 +29,7 @@ jobs:
         run: |
           exec > >(tee -a "$GITHUB_WORKSPACE/sweetgl.log") 2>&1
           mkdir -p research
-          git clone --depth 1 --branch "${{ inputs.mesa_tag }}" https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
+          git clone -q --depth 1 --branch "${{ inputs.mesa_tag }}" https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
           (cd research/mesa && patch -p1 < ../../tools/qemuvmgl/mesa.patch)
       - name: Configure Mesa for iOS (virgl)
         shell: bash
@@ -41,7 +41,7 @@ jobs:
         if: failure()
         run: |
           [ -f sweetgl.log ] || exit 0
-          t=$(tail -n 45 sweetgl.log | cut -c1-260 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+          t=$(tr '\r' '\n' < sweetgl.log | grep -v '^Updating' | tail -n 25 | cut -c1-260 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
           echo "::error title=sweetgl log tail::$t"
       - uses: actions/upload-artifact@v4
         with:
