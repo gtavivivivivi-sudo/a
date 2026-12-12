@@ -34,7 +34,7 @@ jobs:
           git clone -q --depth 1 --branch "${{ inputs.mesa_tag }}" https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
           f=research/mesa/src/gallium/meson.build
           sed -i '' "/winsys\/virgl\/common/,+8 s/if not with_platform_windows *$/if not with_platform_windows and host_machine.system() != 'darwin'/" "$f"
-          python3 -c 'import sys,re;p=sys.argv[1];s=open(p).read();open(p,"w").write(re.sub(r"(?m)^(.*winsys/virgl/common.*\n)",lambda m:m[1]+"  libvirgldrm = []\n",s,1))' "$f"
+          python3 -c 'import sys,re;p=sys.argv[1];s=open(p).read();open(p,"w").write(re.sub(r"(?m)^(.*winsys/virgl/common.*\n)",lambda m:m[1]+"  libvirgldrm = []\n  libvirglvtest = []\n",s,1))' "$f"
           if ! grep -q "system() != 'darwin'" "$f"; then grep -n -A10 'with_gallium_virgl' "$f"; exit 1; fi
       - name: Configure Mesa for iOS (virgl)
         shell: bash
