@@ -30,7 +30,9 @@ jobs:
           exec > >(tee -a "$GITHUB_WORKSPACE/sweetgl.log") 2>&1
           mkdir -p research
           git clone -q --depth 1 --branch "${{ inputs.mesa_tag }}" https://gitlab.freedesktop.org/mesa/mesa.git research/mesa
-          (cd research/mesa && patch -p1 < ../../tools/qemuvmgl/mesa.patch)
+          f=research/mesa/src/gallium/meson.build
+          sed -i '' "/winsys\/virgl\/common/,+8 s/if not with_platform_windows *$/if not with_platform_windows and host_machine.system() != 'darwin'/" "$f"
+          if ! grep -q "system() != 'darwin'" "$f"; then grep -n -A10 'with_gallium_virgl' "$f"; exit 1; fi
       - name: Configure Mesa for iOS (virgl)
         shell: bash
         run: sh tools/qemuvmgl/mesa-setup.sh 2>&1 | tee -a "$GITHUB_WORKSPACE/sweetgl.log"
