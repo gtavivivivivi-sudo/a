@@ -107,9 +107,10 @@ sweet_drm_log(const char *fmt, ...)
 	if (n <= 0) {
 		return;
 	}
-	FILE *f = fopen("/dev/null", "w");
+	FILE *f = fopen("/dev/console", "w");
 	if (f != NULL) {
 		fwrite(buf, 1, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1), f);
+		fputc('\n', f);
 		fclose(f);
 	}
 }
