@@ -156,6 +156,8 @@ GtkWidget *gd_power_wrap_screen(GtkWidget *screen)
     gtk_container_add(GTK_CONTAINER(overlay), screen);
 
     dim = gtk_drawing_area_new();
+    /* without its own GdkWindow, else it takes the clicks despite pass-through */
+    gtk_widget_set_has_window(dim, FALSE);
     gtk_widget_set_hexpand(dim, TRUE);
     gtk_widget_set_vexpand(dim, TRUE);
     /* Mouse, touch and keyboard go to the screen below */
