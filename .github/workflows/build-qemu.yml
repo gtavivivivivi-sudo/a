@@ -1,0 +1,62 @@
+name: build-qemu
+'on':
+  workflow_dispatch: null
+  push:
+    branches:
+    - qemu-custom
+permissions:
+  contents: write
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+    - name: Arch packages
+      run: |-
+        pacman -Syu --noconfirm --needed base-devel git github-cli ninja python pkgconf glib2 pixman dtc gtk3 virglrenderer libepoxy mesa
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Dependencies
+      run: |
+        # the workspace of a self-hosted runner survives between runs
+        # old/ is kept on purpose: it holds the macOS asset (its job is disabled), republished if the Release is missing
+        rm -rf build pkg release-notes.md SHA256SUMS qemuvm-*.tar.gz
+        # nothing is installed here: the runner machine must have these (Arch: pacman -S --needed base-devel git ninja python pkgconf glib2 pixman dtc gtk3 virglrenderer libepoxy mesa github-cli)
+        for c in git gh ninja python3 pkg-config strip gcc; do command -v "$c" >/dev/null || { echo "missing on the runner: $c"; exit 1; }; done
+        pkg-config --exists glib-2.0 pixman-1 libfdt gtk+-3.0 || { echo "missing dev libraries (glib2 pixman dtc gtk3)"; exit 1; }
+        # 3D (virtio-gpu-gl-pci, gtk gl=on) needs these: without them configure would silently build without it
+        pkg-config --exists virglrenderer epoxy gbm || { echo "missing dev libraries for 3D (virglrenderer libepoxy mesa/gbm)"; exit 1; }
+    - name: Configure
+      run: |
+        mkdir build && cd build
+        ../configure --target-list=aarch64-softmmu --enable-gtk --enable-opengl --enable-virglrenderer --disable-docs
+    - name: Build
+      run: ninja -C build
+    - name: Smoke test
+      run: |
+        ./build/qemu-system-aarch64 --version
+        ./build/qemu-system-aarch64 -device help | grep -q virtio-gpu-gl-pci
+        printf "info qtree\nquit\n" | ./build/qemu-system-aarch64 -M virt -S -display none -monitor stdio | grep virt-power
+    - name: Package
+      run: |
+        mkdir -p pkg/pc-bios
+        # option ROMs (the virt machine's default NIC needs efi-virtio.rom) and keymaps
+        cp pc-bios/efi-*.rom pkg/pc-bios/
+        cp -RL pc-bios/keymaps pkg/pc-bios/keymaps
+        cp build/qemu-system-aarch64 pkg/
+        strip pkg/qemu-system-aarch64
+        printf '#!/bin/sh\nD="$(cd "$(dirname "$0")" && pwd)"\nexec "$D/qemu-system-aarch64" -L "$D/pc-bios" "$@"\n' > pkg/run.sh
+        chmod +x pkg/run.sh
+        ./pkg/qemu-system-aarch64 --version | head -1 > pkg/VERSION.txt
+        # the packaged copy must work the same way the user runs it
+        printf 'info qtree\nquit\n' | ./pkg/run.sh -M virt -S -display none -monitor stdio | grep virt-power
+        du -sh pkg
+        tar -C pkg -czf qemuvm-linux-x86_64.tar.gz .
+    - name: Release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |-
+        gh release delete qemu-custom-latest --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+        gh release create qemu-custom-latest qemuvm-linux-x86_64.tar.gz --prerelease --target "$GITHUB_SHA" --title qemu-custom-latest --notes "Linux x86_64, built in an Arch container." -R "$GITHUB_REPOSITORY"
