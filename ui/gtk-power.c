@@ -163,6 +163,7 @@ GtkWidget *gd_power_wrap_screen(GtkWidget *screen)
     /* Mouse, touch and keyboard go to the screen below */
     gtk_widget_set_can_focus(dim, FALSE);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), dim);
+    gtk_widget_set_has_window(dim, FALSE); /* its own GdkWindow would eat the clicks */
     gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(overlay), dim, TRUE);
     g_signal_connect(dim, "draw", G_CALLBACK(dim_draw), NULL);
 
