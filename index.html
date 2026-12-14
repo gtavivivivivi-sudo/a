@@ -1,0 +1,34 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>iPadOS-Qemu: iPadOS 16.6.1 в виртуальной машине</title>
+<meta name="description" content="Экспериментальный запуск iPadOS 16.6.1 в QEMU с пропатченным ядром XNU.">
+<style>
+:root{--bg:#eef1f8;--fg:#1b2140;--mut:#59618a;--card:#fff;--line:#ccd3e8;--acc:#3552d6;--scr:#1d2450;--log:#cfe0ff;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#161b36;--fg:#e8ecff;--mut:#a3acd6;--card:#1f2648;--line:#343d6b;--acc:#8fa6ff;--scr:#0f1330}}
+*{box-sizing:border-box;margin:0}body{background:var(--bg);color:var(--fg);font:17px/1.6 system-ui,sans-serif}
+main{max-width:960px;margin:auto;padding:48px 20px}
+.hero{display:grid;grid-template-columns:1fr 300px;gap:40px;align-items:center}
+h1{font-size:clamp(34px,6vw,54px);line-height:1.1;margin-bottom:16px}h2{margin:56px 0 16px;font-size:24px}
+p{color:var(--mut);max-width:60ch}
+.pad{border:14px solid #2b3157;border-radius:30px;background:var(--scr);aspect-ratio:3/4;padding:16px;font:12px/1.8 ui-monospace,monospace;color:var(--log);overflow:hidden;overflow-wrap:anywhere}
+ul{list-style:none;padding:0;border-top:1px solid var(--line)}
+li{display:flex;gap:14px;padding:14px 0;border-bottom:1px solid var(--line)}
+li svg{flex:none;width:22px;height:22px;margin-top:3px;fill:none;stroke:var(--acc);stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+li span{color:var(--mut)}li b{display:block;color:var(--fg)}
+pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;overflow-x:auto;font-size:14px}
+@media(max-width:700px){.hero{grid-template-columns:1fr}.pad{max-width:280px}}
+</style></head><body><main>
+<svg hidden><symbol id="ok" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></symbol><symbol id="wip" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol></svg>
+<section class="hero"><div><h1>iPadOS в QEMU</h1>
+<p>Экспериментальный проект: iPadOS 16.6.1 (сборка 20G81, профиль iPad 7) грузится в виртуальной машине с пропатченным ядром XNU и своим устройством QemuVM.</p></div>
+<div class="pad" aria-label="Пример строк из лога загрузки">QEMUVM FB<br>QEMUVM GPU<br>QEMUVM TOUCH: qemuvm-touch registered<br>exec liveactivitiesd<br>exec corespeechd</div></section>
+<h2>Что уже работает</h2><ul>
+<li><svg><use href="#ok"/></svg><span><b>Рабочий стол</b>Система доходит до интерфейса, на двух ядрах.</span></li>
+<li><svg><use href="#ok"/></svg><span><b>Кнопки устройства</b>Home, питание и громкость из окна с рамкой.</span></li></ul>
+<h2>В работе</h2><ul>
+<li><svg><use href="#wip"/></svg><span><b>Тач</b>Причина найдена и исправлена в QEMU, ждёт проверки на живой системе.</span></li>
+<li><svg><use href="#wip"/></svg><span><b>3D-ускорение</b>sweetgl (Mesa virgl) собирается, но ещё не подтверждён в работе.</span></li>
+<li><svg><use href="#wip"/></svg><span><b>Батарея</b>Показывает неверный заряд.</span></li></ul>
+<h2>Запуск</h2><p>Нужен Linux, кастомный QEMU и собранный корень из IPSW. Файлы Apple проект не распространяет.</p>
+<pre>python3 tools/userland.py --gpu gl --cpus 4 --frame</pre>
+</main></body></html>
