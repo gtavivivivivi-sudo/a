@@ -232,6 +232,11 @@ void sweetgl_vibrant_fill_install(void);
 __attribute__((constructor)) static void
 sweetgl_load(void)
 {
+	FILE *con = fopen("/dev/console", "w");
+	if (con != NULL) {
+		fprintf(con, "sweetgl: loaded into %s\n", getprogname());
+		fclose(con);
+	}
 	if (strcmp(getprogname(), "SpringBoard") == 0) {
 		sweetgl_vibrant_fill_install();
 		const char *d = getenv("SWEETGL_LAYERDUMP");
