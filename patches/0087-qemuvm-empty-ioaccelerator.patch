@@ -1,0 +1,36 @@
+0087: publish an empty IOAcceleratorES (ry-diffusion/Bergamota 0122, MIT). Off with boot-arg qemuvm_accel=0.
+
+diff --git a/iokit/Kernel/arm/QemuVMFramebuffer.cpp b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+index 6f438c2..29666e0 100644
+--- a/iokit/Kernel/arm/QemuVMFramebuffer.cpp
++++ b/iokit/Kernel/arm/QemuVMFramebuffer.cpp
+@@ -81,6 +81,11 @@ class IOMobileFramebuffer : public IOService {
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+ 
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
+ class IOMobileFramebufferUserClient;
+ 
+ class AppleCLCD : public IOMobileFramebuffer {
+@@ -937,6 +942,17 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	uint32_t accelOn = 1;
++	(void)PE_parse_boot_argn("qemuvm_accel", &accelOn, sizeof(accelOn));
++	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
++	if (accel != NULL && accel->init()) {
++		accel->setName("sgx");
++		if (accel->attach(this)) {
++			accel->registerService();
++			IOLog("QEMUVM FB: empty IOAcceleratorES published\n");
++		}
++	}
++	OSSafeReleaseNULL(accel);
+ 	registerService();
+ 	IOLog("QEMUVM FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
