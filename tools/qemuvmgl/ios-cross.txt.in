@@ -9,8 +9,8 @@ strip = '@DEV@/Toolchains/XcodeDefault.xctoolchain/usr/bin/strip'
 pkg-config = 'false'
 
 [built-in options]
-c_args = ['-I@INC@']
-cpp_args = ['-I@INC@']
+c_args = ['-I@INC@', '-Werror=unguarded-availability-new']
+cpp_args = ['-I@INC@', '-Werror=unguarded-availability-new']
 
 [host_machine]
 system = 'darwin'

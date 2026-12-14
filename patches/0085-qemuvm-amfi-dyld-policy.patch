@@ -2,7 +2,7 @@ diff --git a/bsd/kern/qemuvm_amfi.c b/bsd/kern/qemuvm_amfi.c
 index 601b9fb..ced6e38 100644
 --- a/bsd/kern/qemuvm_amfi.c
 +++ b/bsd/kern/qemuvm_amfi.c
-@@ -305,7 +305,32 @@ qemuvm_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+@@ -305,7 +305,37 @@ qemuvm_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
  	}
  }
  
@@ -27,6 +27,11 @@ index 601b9fb..ced6e38 100644
 +	if (copyin(arg, a, sizeof(a)) != 0 || a[1] == 0) {
 +		return EFAULT;
 +	}
++	char who[32] = {0};
++	proc_selfname(who, sizeof(who));
++	if (strncmp(who, "backboardd", 10) == 0) {
++		printf("QEMUVM AMFI: dyld policy query from %s\n", who);
++	}
 +	return copyout(&flags, (user_addr_t)a[1], sizeof(flags));
 +}
 +
@@ -35,7 +40,7 @@ index 601b9fb..ced6e38 100644
  	.mpo_vnode_check_signature = qemuvm_amfi_vnode_check_signature,
  };
  
-@@ -360,7 +385,7 @@ static struct mac_policy_conf qemuvm_sandbox_mac_conf = {
+@@ -360,7 +390,7 @@ static struct mac_policy_conf qemuvm_sandbox_mac_conf = {
  static mac_policy_handle_t qemuvm_sandbox_mac_handle;
  
  static struct mac_policy_conf qemuvm_amfi_mac_conf = {
