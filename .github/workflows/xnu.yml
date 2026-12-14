@@ -121,7 +121,7 @@ jobs:
           [ -n "$p" ] && echo "::error title=patch problems::$p"
           e=$(pick ' error: |\*\*\* \[|ld: error|undefined symbol|clang: error|BUILD FAILED' 16)
           [ -n "$e" ] && echo "::error title=build errors::$e"
-          t=$(tail -n 18 xnu-build.log | tr '\r' '\n' | cut -c1-200 | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0}')
+          t=$(tr '\r' '\n' < xnu-build.log | grep -v '^Updating' | tail -n 18 | cut -c1-200 | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0}')
           echo "::warning title=log tail::$t"
           echo "::notice title=build log::$(wc -l < xnu-build.log) lines"
 
