@@ -13,7 +13,7 @@ jobs:
     steps:
     - name: Arch packages
       run: |-
-        pacman -Syu --noconfirm --needed base-devel git github-cli ninja python pkgconf glib2 pixman dtc gtk3 virglrenderer libepoxy mesa libslirp-dev
+        pacman -Syu --noconfirm --needed base-devel git github-cli ninja python pkgconf glib2 pixman dtc gtk3 virglrenderer libepoxy mesa libslirp
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
     - uses: actions/checkout@v4
       with:
