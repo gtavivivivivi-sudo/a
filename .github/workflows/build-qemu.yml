@@ -31,7 +31,7 @@ jobs:
     - name: Configure
       run: |
         mkdir build && cd build
-        ../configure --target-list=aarch64-softmmu --enable-gtk --enable-opengl --enable-virglrenderer --disable-docs --enable-slirp --audio-drv-list=pipewire,sdl,alsa
+        ../configure --target-list=aarch64-softmmu --enable-gtk --enable-opengl --enable-virglrenderer --disable-docs --enable-slirp
     - name: Build
       run: ninja -C build
     - name: Smoke test
